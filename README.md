@@ -58,7 +58,9 @@ python scripts/verify_final_archive.py
 - `experiments/final_clean150_ema/`：最终核心训练/推理/评测代码快照及依赖说明。
 - `media/final-arx/`：三条成功/一条失败完整录像、终帧与SHA256清单。
 
-大权重、H5、虚拟环境、平台会话和完整physics.jsonl留在个人研究存储，不提交Git。A800运行结束后已释放到0MiB，并核实Notebook已关机。本次归档不重新开机；GitHub推送需用户确认。
+本仓库提供代码快照、实验报告、机器可读结果和代表视频，不包含模型权重、原始 H5 或运行环境。最终 EMA 已训练参数与新采 150 条 Train 数据已完成私有备份，并逐项核验大小及 SHA-256；冻结的 PACE 基座需从原来源另行获取。SCNet 项目运行文件已清理，原 Notebook 已释放。
+
+核心代码快照依赖固定版本 OpenPI/PACE、ARX 适配模块与仿真资产，详见[运行依赖说明](experiments/final_clean150_ema/README.md)。离线证据核验可直接运行上面的 CPU 命令。
 
 ## 历史研究记录
 

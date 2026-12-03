@@ -1,6 +1,6 @@
 # π₀.₅ → ARX-X5：七阶段最终实验报告
 
-更新：2026-11-26（Australia/Sydney）。任务：RoboTwin `handover_block`。最终运行：`step5-openpi-clean150-20261126-v1`。本报告依据已保存结果离线整理，本次归档没有启动 A800 或无卡实例。
+实验完成：2026-11-26；文档整理：2026-12-03（Australia/Sydney）。任务：RoboTwin `handover_block`。最终运行：`step5-openpi-clean150-20261126-v1`。本报告依据已保存的日志、配置和录像编写。
 
 ## 1. 最终结果与研究结论
 
@@ -20,7 +20,7 @@
 |4 动作空间/坐标统一|分别建立原生 ARX delta/absolute 接口与冻结 Aloha→ARX FK/IK 映射；初始化重力补偿 A/B、原始动作解码对照|原生微调接口可用；冻结映射实验独立保留，不作为微调成功|
 |5 微调|混合 LoRA step0600、40-clean、40clean+160randomized、190-clean 辅助损失、150-clean 纯 Flow/EMA|至少两类训练方案有可比较策略；最终 EMA2000 完成 2000 次更新|
 |6 跨本体仿真|原始初态、实时模型、原生 qpos/TOPP/check_success，固定 seed0–4 并扩到0–9，全部有日志与录像|最终10/10抓起、8/10交接、7/10完整成功|
-|7 消融与总结|同口径 K 对照、混合基线、新旧训练方案、历史域偏移探索、失败归因、视频与证据索引|本报告/README/JSON/CSV与提交清单已整理；GitHub推送待用户确认|
+|7 消融与总结|同口径 K 对照、混合基线、新旧训练方案、历史域偏移探索、失败归因、视频与证据索引|最终报告、README、JSON/CSV、代码快照与代表视频已合入 main|
 
 阶段 3/4 的接口证据可追溯到[数据抽样](../../robotwin_data_probe.md)、[ARX/Aloha 工具坐标约定](../../robotwin_control_adapter_spec.md)及本次[历史审计索引](evidence_index.md)。早期冻结映射存在代理关节自碰撞、选解与重定向问题；这些结果没有因最终微调成功而被改写。
 
@@ -53,7 +53,7 @@
 
 本项目采用官方Flow目标与EMA思想，同时保留自定义六阶段采样、状态微扰及ARX适配；“标准”指目标函数与采样推理方式，**不是未改动的整套官方默认训练配置**。最终模型同时有全参微调与语言LoRA，不应简称为“只训LoRA”。
 
-第2000步Adam count=2000，最终flow_loss=0.0040533。安装版Orbax的同步save后误调用异步等待API，CPU小对象回归发现并修复；完整2000 checkpoint提交完成后接续恢复EMA，没有重复训练更新或重置Adam。之后十场推理正常完成，在线权重、EMA、Adam均保留。见[保存恢复凭证](../../research/final_20261126/completion.json)。
+第2000步Adam count=2000，最终flow_loss=0.0040533。安装版Orbax的同步save后误调用异步等待API，CPU小对象回归发现并修复；完整2000 checkpoint提交完成后接续恢复EMA，没有重复训练更新或重置Adam。之后十场推理正常完成；当时的在线权重、EMA 与 Adam 保存状态均已核对。最终私有备份保留 EMA 推理参数，不含 Adam 或在线权重。见[保存恢复凭证](../../research/final_20261126/completion.json)。
 
 ## 4. 评测协议与同口径总表
 
@@ -115,8 +115,8 @@
 
 [展示目录](../../media/final-arx/README.md)保留3条完整成功（seed0/5/9）和1条完整失败（seed3），原文件未剪辑；四条合计3,490,096字节，逐文件SHA256、帧数与本地全帧解码结果见[manifest](../../media/final-arx/manifest.json)。视频为每执行动作一帧、10fps播放，不能把28秒播放时长当作28秒物理仿真时间；持物时长来自物理tick×dt。
 
-原始checkpoint、H5、PACE基座、完整物理日志与全场视频保留在本人远端项目中；本仓库归档摘要、必要JSON/CSV、代表视频与最终核心代码快照。运行快照依赖固定OpenPI/PACE、部署端原ARX数据/适配/服务模块和资产，不能在无权重/数据的普通CPU环境一键重训；离线结果核对脚本可直接运行。原研究文件字节不被本报告覆盖；公开副本部署路径脱敏，源/归档双哈希及尾部空行规范化分别记录。
+本仓库归档实验摘要、必要 JSON/CSV、代表视频与最终核心代码快照。最终 EMA 已训练参数和新采 150 条 Train 数据另有私有备份，上传文件已逐项校验大小与 SHA-256；备份不含 Adam、在线权重或冻结的 PACE 原基座，原基座需从原来源另行获取。SCNet 上的项目运行文件已清理，不能再依赖历史部署路径恢复实验。运行快照依赖固定OpenPI/PACE、部署端原ARX数据/适配/服务模块和资产，不能在无权重/数据的普通CPU环境一键重训；离线结果核对脚本可直接运行。原研究文件字节不被本报告覆盖；公开副本部署路径脱敏，源/归档双哈希及尾部空行规范化分别记录。
 
-A800完成后显存0MiB、无CUDA计算进程，关机API返回0/success，控制台已核实Terminated。关机请求落盘时间为北京时间2026-11-26 05:21:38（悉尼08:21:38）；这不是精确物理停机或账单结算秒。当前整理不产生新的算力实例费用。
+实验结束后，资源收尾记录显示 GPU 显存为 0 MiB、无 CUDA 计算进程，Notebook 关机状态为 Terminated。原实例随后已释放。详细实验收尾证据见[resource-closeout.json](../../research/final_20261126/resource-closeout.json)。
 
-完整索引：[evidence_index.md](evidence_index.md)。机器可读统一结果：[comparison.json](../../research/final_20261126/comparison.json)，[十场CSV](../../research/final_20261126/ten-seed-results.csv)。GitHub发布在用户确认后执行。
+完整索引：[evidence_index.md](evidence_index.md)。机器可读统一结果：[comparison.json](../../research/final_20261126/comparison.json)，[十场CSV](../../research/final_20261126/ten-seed-results.csv)。

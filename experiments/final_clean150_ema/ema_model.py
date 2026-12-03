@@ -14,8 +14,9 @@ def trainable(path,value):
  action=p[:2]==('PaliGemma','llm') and any(str(x).endswith('_1') for x in p[2:])
  io=p[0] in ('action_in_proj','action_out_proj','time_mlp_in','time_mlp_out','state_proj','action_time_mlp_in','action_time_mlp_out')
  return issubclass(value.type,nnx.Param) and (visual or language_lora or action or io)
-def load(root,with_optimizer=True):
- params_path=original.validate_install(root,full_hash=False)
+def load(root,with_optimizer=True,base_params=None):
+ # Explicit params avoid dependence on the former deployment cache layout.
+ params_path=base_params if base_params is not None else original.validate_install(root,full_hash=False)
  _,config=original.model_configs();config=dataclasses.replace(config,action_expert_variant='gemma_300m')
  graph,state=nnx.split(nnx.eval_shape(config.create,jax.random.key(42)))
  spec=flatten_dict(state.to_pure_dict());base=flatten_dict(openpi_model.restore_params(params_path,dtype=jnp.bfloat16))

@@ -43,6 +43,13 @@ def check():
   assert hashlib.sha256(b).hexdigest()==entry['sha256']
   assert entry['frames']==raw[str(entry['seed'])]['actions']+1
  for source in read(E/'source-provenance.json'):
-  p=ROOT/source['archived'];assert hashlib.sha256(p.read_bytes()).hexdigest()==source['archive_sha256']
+  archived=Path(source['archived'])
+  if archived.parts[:2]==('experiments','final_clean150_ema'):
+   p=ROOT/'experiments/final_clean150_ema/snapshot_20261126'/archived.name
+  else:
+   p=ROOT/archived
+  assert hashlib.sha256(p.read_bytes()).hexdigest()==source['archive_sha256']
+ for item in read(ROOT/'docs/final_20261126/standalone-analysis-provenance.json'):
+  assert hashlib.sha256((ROOT/item['path']).read_bytes()).hexdigest()==item['sha256']
  print('PASS: 10/10 grasp, 8/10 transfer, 7/10 official; receipts/CSV/splits/stats/media/source hashes agree; Notebook terminated.')
 if __name__=='__main__':check()

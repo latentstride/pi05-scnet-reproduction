@@ -1,11 +1,24 @@
-import json,sys,hashlib,os
+import argparse,json,sys,hashlib,os
 from pathlib import Path
+from runtime_paths import configure_imports, required_path
+parser=argparse.ArgumentParser(description='Extract new 150 Train episodes and compute paired statistics')
+parser.add_argument('root',type=Path)
+parser.add_argument('out',type=Path)
+parser.add_argument('--source',help='190-clean source H5; or PI05_SOURCE_H5')
+parser.add_argument('--dataset',help='New output H5; or PI05_DATASET')
+parser.add_argument('--collection-manifest',help='Accepted collection manifest; or PI05_COLLECTION_MANIFEST')
+parser.add_argument('--runtime-root',help='Root supplying scripts.step5_arx')
+args=parser.parse_args()
+source=required_path(args.source,'PI05_SOURCE_H5',parser,'--source')
+dest=required_path(args.dataset,'PI05_DATASET',parser,'--dataset')
+manifest_path=required_path(args.collection_manifest,'PI05_COLLECTION_MANIFEST',parser,'--collection-manifest')
+configure_imports(args.runtime_root)
 import h5py,numpy as np
 from scripts.step5_arx.data import stats,delta,partitions,CAMERAS,digest
-root=Path(sys.argv[1]);out=Path(sys.argv[2]);source=root/'data/step5-arx-190clean-v1/arx-drive-target-190clean-v1.h5'
-dest=root/'data/step5-arx-clean150-newnorm-20261126-v1.h5'
+root,out=args.root,args.out
+out.mkdir(parents=True,exist_ok=True)
 if dest.exists():raise FileExistsError(dest)
-manifest=json.loads((root/'results/step5-arx-clean190-auto-20261125-v1/collection-manifest.json').read_text())
+manifest=json.loads(manifest_path.read_text())
 assert len(manifest['accepted'])==150
 states=[];actions=[];original=partitions();splits=dict(train=list(range(50,200)),val=original['val'],test=original['test'])
 before=dict(size=source.stat().st_size,mtime_ns=source.stat().st_mtime_ns)

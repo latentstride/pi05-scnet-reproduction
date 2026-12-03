@@ -62,6 +62,10 @@ python scripts/verify_final_archive.py
 
 核心代码快照依赖固定版本 OpenPI/PACE、ARX 适配模块与仿真资产，详见[运行依赖说明](experiments/final_clean150_ema/README.md)。离线证据核验可直接运行上面的 CPU 命令。
 
+推理入口现支持 HF safetensors EMA 分区与原 Orbax checkpoint；HF 入口已完成本地静态接线，尚未在全新云端环境重跑全套 10-seed，既有成绩仍以原实验记录为准。
+
 ## 历史研究记录
 
 保留[2026-11-06 README](docs/final_20261126/README_historical_20261106.md)、[官方功能复现](evaluation_report.md)、[冻结G2失败分析](docs/g2_failure_root_cause_report.md)与[原任务选型](robotwin_feasibility.md)。早期冻结/映射成绩与本轮微调成绩分别评价，原报告不覆盖。
+
+另按原提交归档[100 条专家数据与静态 IK 分析](research/robotwin100_course/README.md)和[梯度、标签冲突审计](research/step6/lora-mainline-20261123/k4-learning/README.md)。这些是只读历史分析，不作为当前模型控制或评测入口。

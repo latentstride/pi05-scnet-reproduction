@@ -1,0 +1,107 @@
+[
+  {
+    "pr": 5,
+    "commit": "3f95695d3c8bd9aabf9a626373032547c205bdb7",
+    "path": "research/robotwin100_course/REPORT.md",
+    "sha256": "4d75b6bd8bacdd188ec816e44546cd54823d99caf13dafde9e1ee4e108023d50",
+    "bytes": 5320
+  },
+  {
+    "pr": 5,
+    "commit": "3f95695d3c8bd9aabf9a626373032547c205bdb7",
+    "path": "research/robotwin100_course/code/analyze100.py",
+    "sha256": "19578da8d6ef8ab639010a7c81aa05eb82bc43b8530b0114db563bb8631704b5",
+    "bytes": 10384
+  },
+  {
+    "pr": 5,
+    "commit": "3f95695d3c8bd9aabf9a626373032547c205bdb7",
+    "path": "research/robotwin100_course/code/map100.py",
+    "sha256": "c9feacad617638561a48b7080a10cc70133ebcc938b8bed94d04840892cd1e85",
+    "bytes": 7726
+  },
+  {
+    "pr": 5,
+    "commit": "3f95695d3c8bd9aabf9a626373032547c205bdb7",
+    "path": "research/robotwin100_course/code/verify_results.py",
+    "sha256": "f29c2a8e43a94c6004aff687cf02c3460f398622b478151024449d65a0571ab7",
+    "bytes": 3420
+  },
+  {
+    "pr": 5,
+    "commit": "3f95695d3c8bd9aabf9a626373032547c205bdb7",
+    "path": "research/robotwin100_course/data/trajectory_quality.csv",
+    "sha256": "6e430a0698ec0a80e62b321042e547e35b7d49d4596123cddd6f7b057ccc4d30",
+    "bytes": 15621
+  },
+  {
+    "pr": 5,
+    "commit": "3f95695d3c8bd9aabf9a626373032547c205bdb7",
+    "path": "research/robotwin100_course/data/ik_results_full.csv",
+    "sha256": "888358382bcd2ba272479853942de01a98f28baa429975b2e915185d35bc44db",
+    "bytes": 5139205
+  },
+  {
+    "pr": 5,
+    "commit": "3f95695d3c8bd9aabf9a626373032547c205bdb7",
+    "path": "research/robotwin100_course/data/mapping_summary_full.json",
+    "sha256": "474d93cf8f95bee45346e8b9f38672798a3d1fbe05bd2a3b022509e6c3f69d0e",
+    "bytes": 1518
+  },
+  {
+    "pr": 5,
+    "commit": "3f95695d3c8bd9aabf9a626373032547c205bdb7",
+    "path": "research/robotwin100_course/data/download_manifest.json",
+    "sha256": "9c28bffabb66d7e7858b13a6eeae2f4333fdbc5e1fc6dd998eee84b04e132a49",
+    "bytes": 75327
+  },
+  {
+    "pr": 5,
+    "commit": "3f95695d3c8bd9aabf9a626373032547c205bdb7",
+    "path": "research/robotwin100_course/data/download_manifest-arx.json",
+    "sha256": "9f225ab59ced9b2ce07d507535185a7065b7975d4fd545a1300d80303960d14e",
+    "bytes": 37450
+  },
+  {
+    "pr": 8,
+    "commit": "03d24195c352f499800c432e25d5f7be6164c990",
+    "path": "research/step6/lora-mainline-20261123/k4-learning/grip-gradient-audit.json",
+    "sha256": "30ba21e07efa6557a05fb4379a2f201e9d4ba018e3586bee377dcd15a9c98bd9",
+    "bytes": 14881
+  },
+  {
+    "pr": 8,
+    "commit": "03d24195c352f499800c432e25d5f7be6164c990",
+    "path": "research/step6/lora-mainline-20261123/k4-learning/exact-input-label-aliasing.json",
+    "sha256": "4cf917c2db1f9eb43c42c4110cb0b92f44675c8b5a8829dfb360f5c9078d959a",
+    "bytes": 117758
+  },
+  {
+    "pr": 8,
+    "commit": "03d24195c352f499800c432e25d5f7be6164c990",
+    "path": "research/step6/lora-mainline-20261123/k4-learning/completed-comparison.json",
+    "sha256": "fe25159dae0ada5ab30b29823d0fd4f21cfcb06bf32084f64908ff3c89e82115",
+    "bytes": 74938
+  },
+  {
+    "pr": 8,
+    "commit": "03d24195c352f499800c432e25d5f7be6164c990",
+    "path": "research/step6/lora-mainline-20261123/k4-learning/matched-label-repair-result.json",
+    "sha256": "465be95fd855d09d12b909cc7172a3a83e89d1297c290b12c1a013809fc744da",
+    "bytes": 3193
+  },
+  {
+    "pr": 8,
+    "commit": "03d24195c352f499800c432e25d5f7be6164c990",
+    "path": "research/step6/lora-mainline-20261123/k4-learning/audit_grip_gradient.py",
+    "sha256": "a8fadde955261ce559fcaf5c2c34a5ea19ec13b01dffa99200d38e854178f869",
+    "bytes": 4586
+  },
+  {
+    "pr": 8,
+    "commit": "03d24195c352f499800c432e25d5f7be6164c990",
+    "path": "research/step6/lora-mainline-20261123/k4-learning/audit_pregrasp_labels.py",
+    "sha256": "6a6d806517b213dabcbe39f455d17941ce8e432db4bdb23f6c3a89bc7d0eb6b7",
+    "bytes": 2447
+  }
+]

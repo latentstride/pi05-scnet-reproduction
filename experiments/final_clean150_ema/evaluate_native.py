@@ -15,10 +15,11 @@ import sys
 import time
 import traceback
 
-import numpy as np
+from runtime_paths import configure_imports, required_path
 
 
 def serial(x):
+    import numpy as np
     if isinstance(x, np.ndarray):
         return x.tolist()
     if isinstance(x, np.generic):
@@ -33,17 +34,25 @@ def write(path, value):
 
 
 def main():
-    chunk=int(os.environ["ACTION_CHUNK_K"])
-    if chunk not in (4,8,15,25):raise ValueError("K must be4/8/15/25")
     parser = argparse.ArgumentParser()
     parser.add_argument('root', type=Path)
     parser.add_argument('out', type=Path)
     parser.add_argument('seed', type=int)
     parser.add_argument('--port', type=int, default=52060)
+    parser.add_argument('--pace-dir', help='Pinned PACE/RoboTwin checkout; or PI05_PACE_DIR')
+    parser.add_argument('--runtime-root', help='Root supplying scripts.step5_arx')
+    parser.add_argument('--chunk-k', type=int, choices=(4,8,15,25),
+                        default=int(os.environ.get('ACTION_CHUNK_K', '15')))
+    parser.add_argument('--max-actions', type=int, default=600)
     args = parser.parse_args()
+    pace = required_path(args.pace_dir, 'PI05_PACE_DIR', parser, '--pace-dir')
+    configure_imports(args.runtime_root)
+    import numpy as np
+    chunk = args.chunk_k
+    if args.max_actions <= 0:
+        parser.error('--max-actions must be positive')
     args.out.mkdir(parents=True, exist_ok=False)
     root, out = args.root, args.out
-    pace = root / 'tools/a800-closed-loop/PACE-fd2e624cc19325cc9b20a620c82d51c0d8e25cc1'
     os.chdir(pace)
     sys.path[:0] = [str(pace), str(pace / 'pace/src'), str(pace / 'description/utils')]
     # robot.py unconditionally imports this optional class. It is never invoked
@@ -127,7 +136,7 @@ def main():
     try:
         random.seed(args.seed)
         env.setup_demo(now_ep_num=0, seed=args.seed, is_test=True, **settings)
-        env.step_lim = min(env.step_lim,600)
+        env.step_lim = min(env.step_lim,args.max_actions)
         env.set_instruction(PROMPT)
         block = getattr(env.box, 'actor', env.box)
         target = getattr(env.target_box, 'actor', env.target_box)

@@ -1,6 +1,19 @@
 """Native OpenPI compute_loss; equal H50 MSE; trainable-parameter EMA after optimizer step."""
-import json,sys,time,math,gc,shutil
+import argparse,json,sys,time,math,gc,shutil
 from pathlib import Path
+from runtime_paths import configure_imports, required_path
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('root',type=Path)
+parser.add_argument('out',type=Path)
+parser.add_argument('start',type=int)
+parser.add_argument('end',type=int)
+parser.add_argument('--dataset',help='150-clean H5 path; or PI05_DATASET')
+parser.add_argument('--base-params',help='PACE Orbax params path; or PI05_BASE_PARAMS')
+parser.add_argument('--runtime-root',help='Root supplying scripts.step5_arx/lifecycle')
+args=parser.parse_args()
+dataset_path=required_path(args.dataset,'PI05_DATASET',parser,'--dataset')
+configure_imports(args.runtime_root)
+import os
 import flax.nnx as nnx
 import jax,jax.numpy as jnp,numpy as np,optax
 import ema_model as model
@@ -8,13 +21,14 @@ from dataset150 import Dataset
 from sampling_six import SixPhaseSampler
 from augmentation import perturb_samples
 from lifecycle import write
-root,out=map(Path,sys.argv[1:3]);start,end=map(int,sys.argv[3:5])
+root,out=args.root,args.out;start,end=args.start,args.end
+out.mkdir(parents=True,exist_ok=True)
 assert (start,end) in ((0,2000),(2000,3000))
 def lr(count):
  step=jnp.asarray(count)+1.;p=jnp.clip((step-100.)/2900.,0.,1.)
  return jnp.where(step<=100.,3e-5*step/100.,3e-6+.5*(3e-5-3e-6)*(1+jnp.cos(jnp.pi*p)))
 write(out/'training-progress.json',dict(stage='loading_fresh_PACE',start=start,end=end))
-graph,params,frozen,tx,opt,entries=model.load(root)
+graph,params,frozen,tx,opt,entries=model.load(root,base_params=args.base_params or os.environ.get("PI05_BASE_PARAMS"))
 ema=jax.tree.map(lambda a:a,params)
 if start:
  template=dict(online=params.to_pure_dict(),ema=ema.to_pure_dict(),optimizer=jax.tree.leaves(opt))
@@ -37,7 +51,7 @@ def apply(p,e,opt,total):
  u,opt=tx.update(g,opt,p);u=jax.tree.map(lambda a:rate*a,u);p=optax.apply_updates(p,u)
  e=jax.tree.map(lambda old,new:.99*old+.01*new,e,p)
  return p,e,opt,jnp.array([optax.global_norm(g),optax.global_norm(u),rate])
-with Dataset(root/'data/step5-arx-clean150-newnorm-20261126-v1.h5') as ds:
+with Dataset(dataset_path) as ds:
  policy=model.NativePolicy(ds.norm_stats);sampler=SixPhaseSampler(ds);pool=tuple(ds.indices('train',terminal=True))
  write(out/'sampling.json',sampler.manifest());beg=time.monotonic()
  for step in range(start+1,end+1):

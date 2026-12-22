@@ -227,7 +227,9 @@ def validate(root, plan, job):
     )
     decisions = [json.loads(line) for line in (out / "decisions.jsonl").read_text().splitlines()]
     require(len(decisions) == q == len(list((out / "predictions").glob("*.npz"))), "query count")
-    agent = Controller(Config(method, job["schedule"], job["threshold"]))
+    agent = Controller(
+        Config(method, job["schedule"], job["threshold"], protocol.get("detector", "strict"))
+    )
     start = 0
     commands = [setup["initial_drive"]]
     interventions = []
@@ -251,6 +253,8 @@ def validate(root, plan, job):
         decision = agent.choose(state, actions, 600 - start)
         actual = min(decision.k, n - start)
         record = agent.commit(state, actions[:actual], decision, i == q - 1)
+        if "detector" not in protocol and "detector" not in d:
+            record.pop("detector")
         require(all(record[k] == d[k] for k in record), f"prefix mismatch query {i}")
         if record["trigger_used"]:
             interventions.append([i, decision.k])
@@ -367,7 +371,13 @@ def summarize(plan, roots):
             f"initial state mismatch seed {seed}",
         )
     missing = [[m, s] for m, s in expected if s not in chosen[m]]
-    result = dict(split=split, missing=missing, issues=issues, valid=sum(map(len, chosen.values())))
+    result = dict(
+        split=split,
+        detector=plan["protocol"].get("detector", "strict"),
+        missing=missing,
+        issues=issues,
+        valid=sum(map(len, chosen.values())),
+    )
     if missing:
         if split != "H":
             result["success_count_bounds"] = {

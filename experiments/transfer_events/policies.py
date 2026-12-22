@@ -10,6 +10,13 @@ from .observations import valid
 
 ARMS = (slice(0, 6), slice(7, 13))
 METHODS = ("F15", "F8", *TIMINGS, "M", "PACE15")
+DETECTORS = ("strict", "stable", "slow3")
+# Wider tolerance is a sensitivity control, excluded from run and plan CLIs.
+BENCHMARK_DETECTORS = (*DETECTORS, "wide")
+DEFAULT_DETECTOR = "stable"
+# A pair of samples with bounded ±0.0002 noise can differ by 0.0004.
+# Applied to command differences. The 0.05 net travel requirement stays in force.
+BANDS = {"stable": 0.0005, "slow3": 0.0005, "wide": 0.0025}
 
 
 @dataclass(frozen=True)
@@ -17,9 +24,11 @@ class Config:
     method: str = "F15"
     schedule: tuple | None = None
     threshold: float | None = None
+    detector: str = DEFAULT_DETECTOR
 
     def __post_init__(self):
         require(self.method in METHODS, "unknown method")
+        require(self.detector in BENCHMARK_DETECTORS, "unknown detector")
         if self.schedule is not None:
             q, k = self.schedule
             require(
@@ -40,8 +49,30 @@ class Decision(NamedTuple):
     diagnostics: dict
 
 
-def detect(state, actions, history, limit):
+def _release(left, c, limit, band):
+    """Return first onset and any veto. Never search past a rejected candidate."""
+    if not band:
+        if np.any(np.diff(left[: c + 1]) > 1e-4):
+            return None, "early_release"
+        return next((i for i in range(c + 1, 51) if left[i] - left[i - 1] > 1e-4), None), None
+
+    # Track excursions from the running minimum, not just adjacent deltas.
+    # Otherwise a slow series of sub-band steps can conceal an early release.
+    window = left[: limit + 1]
+    rises = np.flatnonzero(window - np.minimum.accumulate(window) > band)
+    if not len(rises):
+        return None, "no_release_in_window"
+    r = int(rises[0])
+    if r <= c:
+        return None, "early_release"
+    if left[r] - left[r - 1] <= band:
+        return r, "ambiguous_drift"
+    return r, None
+
+
+def detect(state, actions, history, limit, detector=DEFAULT_DETECTOR):
     left, right = np.vstack([state, actions])[:, [6, 13]].astype(float).T
+    band = 0.0 if detector == "strict" else BANDS[detector]
     events = dict(c=None, r=None)
     info = dict(cross_block=False, positions={})
 
@@ -67,10 +98,16 @@ def detect(state, actions, history, limit):
     events["c"] = c
     if c >= limit:
         return done("close_outside_window")
-    if np.any(left[c - 1 : c + 1] > 0.05) or np.any(np.diff(left[: c + 1]) > 1e-4):
+    if band:
+        before = history.tail[0][13] if c == 1 else right[c - 2]
+        if before - min(right[c - 1], right[c]) <= band:
+            return done("right_chatter")
+    if np.any(left[c - 1 : c + 1] > 0.05):
         return done("early_release")
-    r = next((i for i in range(c + 1, 51) if left[i] - left[i - 1] > 1e-4), None)
+    r, veto = _release(left, c, limit, band)
     events["r"] = r
+    if veto:
+        return done(veto)
     if r is None:
         return done("no_release")
     if r > limit:
@@ -81,12 +118,30 @@ def detect(state, actions, history, limit):
         return done("right_reopened")
     if left[r + 1] <= left[r]:
         return done("spike")
+    if band and left[r + 1] - left[r] <= band:
+        return done("unconfirmed_rise")
+    # Do not attribute the next large jump to a barely rising precursor.
+    if band and left[r] - left[r - 1] < 0.1 * (left[r + 1] - left[r - 1]):
+        return done("ambiguous_onset")
     if left[r + 1] - left[r - 1] <= 0.05:
-        return done("weak_rise")
-    if any(right[i - 2] > 0.05 >= max(right[i - 1 : i + 1]) for i in range(c + 1, limit + 1)) or np.any(
-        np.diff(left[r : limit + 1]) < -0.05
-    ):
+        # Experimental ablation only. Keep the original onset and look no
+        # further than K0+1, even if the candidate has more future rows.
+        if detector != "slow3" or r + 2 > limit + 1:
+            return done("weak_rise")
+        if right[r + 2] > 0.05:
+            return done("right_reopened")
+        if min(np.diff(left[r - 1 : r + 3])) < 0.01 or left[r + 2] - left[r - 1] <= 0.05:
+            return done("weak_rise")
+        info["confirmation_rows"] = 3
+    if any(right[i - 2] > 0.05 >= max(right[i - 1 : i + 1]) for i in range(c + 1, limit + 1)):
         return done("conflicting_events")
+    opened = left[r : limit + 1]
+    if np.any(np.diff(opened) < -0.05):
+        return done("conflicting_events")
+    if band:
+        # A reversal can be spread over several sub-threshold steps.
+        if np.any(np.maximum.accumulate(opened) - opened > 0.05):
+            return done("release_reversed")
     info["positions"] = dict(Early=c, Mid=(c + r) // 2, Late=max(c, r - 4))
     return done("opportunity")
 
@@ -117,7 +172,7 @@ def select_prefix(state14, actions50x14, history, remaining, config):
         return Decision(min(8, limit), "fixed", {}, {})
     if history.used and method in TIMINGS:
         return Decision(limit, "used", {}, {})
-    reason, events, info = detect(state, actions, history, limit)
+    reason, events, info = detect(state, actions, history, limit, config.detector)
     if method == "F15":
         return Decision(limit, "fixed", events, dict(info, shadow=reason))
     if reason == "opportunity":

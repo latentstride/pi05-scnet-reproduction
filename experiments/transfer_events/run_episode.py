@@ -8,7 +8,7 @@ import numpy as np
 
 from .common import ROOT, require
 from .observations import History, Observation, commit_execution
-from .policies import METHODS, Config, select_prefix
+from .policies import DEFAULT_DETECTOR, DETECTORS, METHODS, Config, select_prefix
 
 
 def fingerprint(value):
@@ -18,6 +18,7 @@ def fingerprint(value):
 
 class Controller:
     def __init__(self, config):
+        require(config.detector in DETECTORS, "offline comparison only")
         self.config = config
         self.history = History()
 
@@ -31,6 +32,7 @@ class Controller:
         self.history = commit_execution(previous, rows, obs, len(rows))
         return dict(
             method=self.config.method,
+            detector=self.config.detector,
             query_index=previous.query_index,
             k_requested=decision.k,
             k_executed=len(rows),
@@ -67,10 +69,13 @@ def virtual_episode(initial, query, config, *, budget=600, success_after=None):
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--method", required=True, choices=METHODS)
+    parser.add_argument("--detector", choices=DETECTORS, default=DEFAULT_DETECTOR)
     parser.add_argument("--schedule", type=int, nargs=2)
     parser.add_argument("--threshold", type=float)
     args, rest = parser.parse_known_args()
-    config = Config(args.method, tuple(args.schedule) if args.schedule else None, args.threshold)
+    config = Config(
+        args.method, tuple(args.schedule) if args.schedule else None, args.threshold, args.detector
+    )
     sys.path.insert(0, str(ROOT / "experiments/final_clean150_ema"))
     import evaluate_native
 

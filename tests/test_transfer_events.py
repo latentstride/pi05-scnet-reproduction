@@ -15,13 +15,7 @@ from experiments.transfer_events.observations import (
 from experiments.transfer_events.policies import ARMS, Config, select_prefix
 from experiments.transfer_events.replay_prefix import replay
 from experiments.transfer_events.run_episode import virtual_episode
-
-
-def case(c=6, r=12, rise=0.075377):
-    x = np.zeros((51, 14))
-    x[: c - 1, 13] = 1
-    x[r:, 6] = np.minimum(np.arange(1, 52 - r) * rise, 1)
-    return x
+from scripts.compare_transfer_detectors import case, counts, evaluate, original
 
 
 def choose(x, method="Early", h=History(), n=600):
@@ -202,53 +196,19 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual([r["next_index"] for r in results.values()], [8, 9, 8, 9])
 
     def test_synthetic_sweep(self):
-        rng = np.random.default_rng(42)
-        errors = []
-        minimum = {}
-        counts = [0, 0]
-        for c in (3, 6, 9):
-            for delay in (1, 3, 6, 9, 12):
-                for slowdown in (1, 2, 3, 4):
-                    for kind in ("clean", "noise", "early", "bounce", "incomplete", "spike"):
-                        r = c + delay
-                        x = case(c, r, 0.075377 / slowdown)
-                        x[: c - 1, 13] = np.linspace(1, 0.1, c - 1)
-                        if kind == "noise":
-                            x[:, 6] = np.clip(x[:, 6] + rng.uniform(-0.0002, 0.0002, 51), 0, 1)
-                        if kind == "early":
-                            x[c - 1 :, 6] = 0.2
-                        if kind == "bounce":
-                            x[c, 13] = 1
-                            x[c + 1 :, 13] = 1
-                        if kind == "incomplete":
-                            x[c - 1 :, 13] = 0.06
-                        if kind == "spike":
-                            x[r + 1 :, 6] = 0
-                        expected = kind in ("clean", "noise") and r <= 15
-                        counts[int(expected)] += 1
-                        d = choose(x)
-                        if d.reason == "event":
-                            self.assertTrue(c <= d.k < d.predicted_events["r"] <= 15)
-                        if expected != (d.reason == "event"):
-                            errors.append((c, r, slowdown, kind, d.reason, expected))
-                            minimum.setdefault(
-                                (kind, slowdown), [c, r, d.reason, x[: r + 2, 6].tolist()]
-                            )
-        print(
-            "synthetic n_neg/n_pos",
-            counts,
-            "FP",
-            sum(not x[-1] for x in errors),
-            "FN",
-            sum(x[-1] for x in errors),
-            "first",
-            errors[:2],
+        data = list(evaluate(original()))
+        summary = counts(data)
+        self.assertEqual(summary["strict"], dict(tp=41, fn=55, tn=264))
+        self.assertEqual(summary["stable"], dict(tp=71, fn=25, tn=264))
+        self.assertEqual(summary["slow3"], dict(tp=90, fn=6, tn=264))
+        self.assertEqual(summary["wide"], dict(tp=71, fn=25, tn=264))
+        self.assertTrue(
+            all(
+                d["r"] == 15 and d["scale"] == 4
+                for d in data
+                if d["detector"] == "slow3" and d["status"] == "fn"
+            )
         )
-        from collections import Counter
-
-        print("miss counts", Counter((e[3], e[2]) for e in errors), "minimal examples", minimum)
-        self.assertFalse(any(not x[-1] for x in errors))
-        self.assertFalse(any(x[2] <= 3 and x[3] == "clean" for x in errors))
 
     def test_realized_pairs(self):
         from experiments.transfer_events.summarize_pairs import realized
@@ -271,3 +231,97 @@ class TestPolicy(unittest.TestCase):
             self.assertEqual(decisions[0].k, duration + 2)
         with self.assertRaises(ValueError):
             Config("RUA")
+
+    def test_first_significant_rise(self):
+        x = case(r=15)
+        x[:15, 6] = 0.012 + np.resize([-0.0002, 0.0002], 15)
+        original_input = x.copy()
+        for name, k in zip(TIMINGS, [6, 10, 11]):
+            d = choose(x, name)
+            self.assertEqual((d.reason, d.k, d.predicted_events), ("event", k, dict(c=6, r=15)))
+            shadow = choose(x, "F15")
+            self.assertEqual(shadow.k, 15)
+            self.assertEqual(shadow.diagnostics["positions"][name], k)
+        np.testing.assert_array_equal(x, original_input)
+        self.assertEqual(
+            select_prefix(x[0], x[1:], History(), 600, Config("Early", detector="strict")).reason,
+            "early_release",
+        )
+        # Do not relabel a failed onset as the next large command.
+        x[8, 6] = 0.014
+        self.assertEqual(choose(x).reason, "spike")
+        x = case()
+        x[7:12, 6] = np.arange(1, 6) * 0.00025
+        self.assertEqual(choose(x).reason, "ambiguous_drift")
+        x = case()
+        x[11, 6] = 0.003
+        self.assertEqual(choose(x).reason, "ambiguous_onset")
+
+    def test_small_motion_and_reversal(self):
+        x = case()
+        x[:5, 13] = 0.0501
+        x[5:, 13] = 0.0499
+        self.assertEqual(choose(x).reason, "right_chatter")
+        x = case(1, 7)
+        prev = x[0].copy()
+        prev[13] = 0.0501
+        x[:2, 13] = 0.0499
+        h = History((tuple(prev), tuple(x[0])), 1)
+        self.assertEqual(choose(x, h=h).reason, "right_chatter")
+        x = case()
+        x[12:16, 6] = [0.035, 0.07, 0.035, 0.0]
+        self.assertEqual(choose(x).reason, "release_reversed")
+        x = case(r=15)
+        x[16, 6] = x[15, 6] + 0.0003
+        self.assertEqual(choose(x).reason, "unconfirmed_rise")
+
+    def test_slow_confirmation_keeps_onset_and_budget(self):
+        def slow(x, remaining=600):
+            return select_prefix(x[0], x[1:], History(), remaining, Config("Late", detector="slow3"))
+
+        x = case(r=14, rise=0.0188)
+        self.assertEqual(choose(x).reason, "weak_rise")
+        self.assertEqual(slow(x).predicted_events, dict(c=6, r=14))
+        self.assertEqual(slow(x).k, 10)
+        self.assertEqual(slow(x).diagnostics["confirmation_rows"], 3)
+        self.assertEqual(slow(x, 14).k, 14)
+        x[16, 13] = 0.1
+        self.assertEqual(slow(x).reason, "right_reopened")
+        x = case(r=15, rise=0.0188)
+        self.assertEqual(slow(x).k, 15)
+        x[17:, 6] = 1
+        self.assertEqual(slow(x).k, 15)
+        x = case(r=10, rise=0.0188)
+        x[12, 6] = x[11, 6]
+        self.assertEqual(slow(x).reason, "weak_rise")
+
+    def test_stress_and_randomized_profiles(self):
+        from scripts.compare_transfer_detectors import check_cases, stress
+
+        for sweep, positives, negatives in [(stress, 900, 630), (check_cases, 600, 1000)]:
+            records = list(evaluate(sweep()))
+            summary = counts(records)
+            for detector in ("strict", "stable", "slow3", "wide"):
+                row = summary[detector]
+                self.assertEqual(row["tp"] + row["fn"] + row["shift"], positives)
+                self.assertEqual(row["tn"] + row["fp"], negatives)
+            for detector in ("stable", "slow3"):
+                self.assertEqual(summary[detector]["tn"], negatives)
+                self.assertEqual(summary[detector]["shift"], 0)
+                self.assertGreater(summary[detector]["tp"], summary["strict"]["tp"])
+            self.assertGreater(summary["slow3"]["tp"], summary["stable"]["tp"])
+            self.assertGreater(summary["wide"]["fp"], 0)
+
+    def test_expert_noise_all_offsets(self):
+        from scripts.compare_transfer_detectors import experts
+
+        if not os.environ.get("ARCHIVE"):
+            self.skipTest("needs local dashboard")
+        archive = Path(os.environ["ARCHIVE"])
+        if not (archive / "02_百条轨迹与可视化/robotwin100_course/data/dashboard_data.json").exists():
+            self.skipTest("no dashboard")
+        records = list(evaluate(experts(archive)))
+        for kind in ("expert", "expert_noise"):
+            by_detector = counts(d for d in records if d["kind"] == kind)
+            for detector in ("stable", "slow3"):
+                self.assertEqual(by_detector[detector], dict(tp=600, tn=900))

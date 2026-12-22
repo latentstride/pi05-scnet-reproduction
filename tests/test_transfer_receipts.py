@@ -256,6 +256,8 @@ class Receipts(unittest.TestCase):
             freeze.update(freeze_inputs(split))
             with self.assertRaises(ValueError):
                 build(split, dict(freeze, analysis_sha256="0" * 64))
+            with self.assertRaisesRegex(ValueError, "detector"):
+                build(split, freeze, detector="slow3")
             p = build(split, freeze)
             verify_plan(p)
             self.assertEqual(len(p["runs"]), n)
@@ -475,3 +477,30 @@ class Receipts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exited"):
             wait_ready(process, self.root, 1, handshake)
         handshake.assert_not_called()
+
+    def test_detector_protocol(self):
+        strict = build("D1", detector="strict")
+        self.assertNotEqual(strict["config_sha256"], self.plan["config_sha256"])
+        self.assertEqual(self.plan["protocol"]["detector"], "stable")
+        with self.assertRaises(ValueError):
+            build("D1", detector="wide")
+        with self.assertRaises(ValueError):
+            Controller(Config(detector="wide"))
+        with self.assertRaises(ValueError):
+            build("L", detector="typo")
+        with self.assertRaises(ValueError):
+            validate(self.folder, strict, strict["runs"][0])
+        p = self.out / "decisions.jsonl"
+        entry = read(p)
+        p.write_text(json.dumps(dict(entry, detector="slow3")) + "\n")
+        with self.assertRaisesRegex(ValueError, "prefix mismatch"):
+            validate(self.folder, self.plan, self.job)
+        # Legacy receipts without an explicit detector must replay under strict.
+        del strict["protocol"]["detector"]
+        strict["config_sha256"] = digest(strict["protocol"])
+        verify_plan(strict)
+        cfg = self.folder / "config.json"
+        save(cfg, dict(read(cfg), protocol=strict["protocol"], config_sha256=strict["config_sha256"]))
+        del entry["detector"]
+        p.write_text(json.dumps(entry) + "\n")
+        self.assertTrue(validate(self.folder, strict, strict["runs"][0])["success"])

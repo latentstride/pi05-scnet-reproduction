@@ -20,7 +20,7 @@ from .common import (
     require,
     sha,
 )
-from .policies import Config
+from .policies import DEFAULT_DETECTOR, DETECTORS, Config
 
 SEEDS = {
     "L": [0, 3, 5, 1, 2, 4, 6, 7, 8, 9],
@@ -87,10 +87,11 @@ def schedule(d1, random_seed=7283):
     return [rng.choice(d1) for _ in SEEDS["D2"]]
 
 
-def freeze_inputs(split):
+def freeze_inputs(split, detector=DEFAULT_DETECTOR):
     directory = ROOT / "experiments/transfer_events"
     files = deployment_files()
     result = dict(
+        detector=detector,
         seed_list_sha256=digest(SEEDS[split]),
         holdout_sha256=H_HASH,
         patch_sha256=digest(files),
@@ -103,7 +104,7 @@ def freeze_inputs(split):
     return result
 
 
-def validate_freeze(split, frozen):
+def validate_freeze(split, frozen, detector):
     require(
         frozen.get("split") == split
         and frozen.get("candidate") in TIMINGS
@@ -113,7 +114,7 @@ def validate_freeze(split, frozen):
     require(re.fullmatch("[a-f0-9]{40}", frozen["git_sha"]), "git_sha")
     for key in ("patch_sha256", "environment_sha256", "analysis_sha256", "policy_sha256"):
         require(re.fullmatch("[a-f0-9]{64}", frozen[key]), key)
-    for field, expected in freeze_inputs(split).items():
+    for field, expected in freeze_inputs(split, detector).items():
         require(frozen[field] == expected, "frozen input mismatch " + field)
     if split == "H":
         require(frozen["holdout_sha256"] == H_HASH, "H hash")
@@ -123,9 +124,10 @@ def validate_freeze(split, frozen):
         require(re.fullmatch("[a-f0-9]{64}", frozen["calibration_sha256"]), "calibration")
 
 
-def build(split, freeze=None):
+def build(split, freeze=None, *, detector=DEFAULT_DETECTOR):
+    require(detector in DETECTORS, "unknown detector")
     if split in ("D2", "H") or freeze is not None:
-        validate_freeze(split, freeze or {})
+        validate_freeze(split, freeze or {}, detector)
     candidate = (freeze or {}).get("candidate")
     methods = {
         "L": ["F15"],
@@ -141,6 +143,7 @@ def build(split, freeze=None):
         holdout_sha256=H_HASH,
         methods=methods,
         review_enabled=False,
+        detector=detector,
     )
     runs = []
     for ordinal, seed in enumerate(SEEDS[split]):
@@ -160,4 +163,10 @@ def build(split, freeze=None):
 
 def verify_plan(plan):
     p = plan["protocol"]
-    require(p["split"] in SEEDS and plan == build(p["split"], p["freeze"]), "plan mismatch")
+    require(p["split"] in SEEDS, "unknown split")
+    expected = build(p["split"], p["freeze"], detector=p.get("detector", "strict"))
+    if "detector" not in p:
+        # Pre-versioned L/D1 plans used the original strict selector only.
+        del expected["protocol"]["detector"]
+        expected["config_sha256"] = digest(expected["protocol"])
+    require(plan == expected, "plan mismatch")

@@ -1,0 +1,477 @@
+import ast
+import json
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+import numpy as np
+
+from experiments.transfer_events.common import (
+    FINAL,
+    H_HASH,
+    ROOT,
+    digest,
+    read,
+    save,
+    sha,
+)
+from experiments.transfer_events.pilot import guard, package, resume, stop, wait_ready
+from experiments.transfer_events.plan import SEEDS, build, schedule, verify_plan
+from experiments.transfer_events.policies import Config
+from experiments.transfer_events.run_episode import Controller
+from experiments.transfer_events.summarize_pairs import (
+    CAMERAS,
+    paired,
+    summarize,
+    validate,
+)
+
+
+def model():
+    return dict(
+        weights="EMA",
+        format="safetensors",
+        ema_decay=0.99,
+        denoise_steps=10,
+        norm_stats=read(FINAL / "norm_stats.json"),
+    )
+
+
+def fixture(root, plan, job, attempt=1):
+    method, seed = job["method"], job["seed"]
+    folder = root / method / f"{seed}-{attempt}"
+    out = folder / "native" / f"seed-{seed}"
+    pred = out / "predictions"
+    pred.mkdir(parents=True)
+    (folder / "service").mkdir()
+    save(
+        folder / "config.json",
+        dict(
+            method=method,
+            seed=seed,
+            attempt=attempt,
+            config_sha256=plan["config_sha256"],
+            protocol=plan["protocol"],
+            git_sha="a" * 40,
+            environment_sha256="b" * 64,
+            patch_sha256="c" * 64,
+        ),
+    )
+    save(
+        folder / "runtime.json",
+        dict(
+            exit_code=0,
+            wall_seconds=1,
+            git_sha="a" * 40,
+            environment_sha256="b" * 64,
+            patch_sha256="c" * 64,
+        ),
+    )
+    save(folder / "service/model.json", model())
+    save(out / "model.json", model())
+    (out / "head.mp4").write_bytes(b"0000ftyp_fixture")
+    reference = read(FINAL / "native-setup-seed0.json")
+    save(
+        out / "setup.json",
+        dict(
+            source_sha256=reference["source_sha256"],
+            native_step_limit=600,
+            dt=0.004,
+            initial_block_pose=[0] * 7,
+            initial_target_pose=[1] * 7,
+            initial_qpos=[[0] * 7] * 2,
+            initial_drive=[0] * 14,
+            settings=dict(
+                camera=reference["settings"]["camera"],
+                domain_randomization=reference["settings"]["domain_randomization"],
+                task_name="handover_block",
+                task_config="demo_clean",
+                embodiment=["ARX-X5"] * 2,
+                embodiment_dis=0.6,
+            ),
+        ),
+    )
+    x = np.zeros((50, 14))
+    path = pred / "query-000.npz"
+    img = np.zeros((240, 320, 3), np.uint8)
+    img[1] = 1
+    np.savez_compressed(path, state=x[0], actions=x, **{k: img + i for i, k in enumerate(CAMERAS)})
+    agent = Controller(Config(method, job["schedule"], job["threshold"]))
+    d = agent.commit(x[0], x[:2], agent.choose(x[0], x, 600), True)
+    d.update(action_start=0, inference_ms=1, prediction_sha256=sha(path))
+    (out / "decisions.jsonl").write_text(json.dumps(d) + "\n")
+    frames = [
+        dict(
+            tick=i,
+            action_index=i - 1 if i else None,
+            query_index=0 if i else None,
+            native_success=i == 2,
+            bilateral=[False, False],
+            contacts=[],
+            support_contact=True,
+            lift_mm=0,
+            drive=x[0].tolist(),
+            box_functional_point=[0] * 3,
+            target_functional_point=[0] * 3,
+        )
+        for i in range(3)
+    ]
+    (out / "physics.jsonl").write_text("".join(json.dumps(f) + "\n" for f in frames))
+    common = dict(
+        status="finished",
+        seed=seed,
+        actions=2,
+        queries=1,
+        grasped=False,
+        transferred_to_right=False,
+        stop_reason="official_success",
+    )
+    save(
+        out / "complete.json",
+        dict(**common, method=method, native_success=True, native_eval_success=True, physics_ticks=2),
+    )
+    save(folder / "native-summary.json", [dict(**common, model="native", official_check_success=True)])
+    return folder, out
+
+
+class Receipts(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.plan = build("D1")
+        self.job = self.plan["runs"][0]
+        self.folder, self.out = fixture(self.root, self.plan, self.job)
+
+    def test_native_compatible(self):
+        subprocess.run(
+            [
+                __import__("sys").executable,
+                "-B",
+                ROOT / "experiments/final_clean150_ema/summarize_native.py",
+                self.folder,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        self.assertTrue(validate(self.folder, self.plan, self.job)["success"])
+
+    def test_corruption(self):
+        for path, key, value in [
+            (self.out / "complete.json", "seed", -1),
+            (self.out / "complete.json", "method", "F8"),
+            (self.out / "complete.json", "stop_reason", "native_step_limit"),
+            (self.out / "complete.json", "native_eval_success", False),
+            (self.out / "complete.json", "native_success", False),
+            (self.out / "complete.json", "native_success", 1),
+            (self.out / "complete.json", "status", "error"),
+            (self.out / "complete.json", "actions", 601),
+            (self.out / "model.json", "weights", "online"),
+            (self.folder / "config.json", "config_sha256", "0" * 64),
+            (self.folder / "runtime.json", "exit_code", 1),
+        ]:
+            with self.subTest(key=key):
+                old = read(path)
+                save(path, {**old, key: value})
+                with self.assertRaises(ValueError):
+                    validate(self.folder, self.plan, self.job)
+                save(path, old)
+        for f in ["physics.jsonl", "decisions.jsonl", "head.mp4"]:
+            p = self.out / f
+            old = p.read_bytes()
+            p.write_bytes(b"")
+            with self.assertRaises(ValueError):
+                validate(self.folder, self.plan, self.job)
+            p.write_bytes(old)
+
+    def test_retry(self):
+        retry, _ = fixture(self.root, self.plan, self.job, 2)
+        report = summarize(self.plan, [retry, self.folder])
+        self.assertEqual(len(report["issues"]), 1)
+        self.assertEqual(report["valid"], 1)
+        self.assertNotIn("pairs", report)
+        with self.assertRaises(RuntimeError):
+            summarize(self.plan, [retry, retry])
+        (self.out / "complete.json").unlink()
+        report = summarize(self.plan, [retry, self.folder])
+        self.assertEqual(report["valid"], 1)
+        self.assertEqual(len(report["missing"]), 49)
+
+    def test_pair_integrity(self):
+        other, out = fixture(self.root, self.plan, self.plan["runs"][1])
+        for path, key, v in [
+            (out / "setup.json", "initial_target_pose", [2] * 7),
+            (other / "config.json", "git_sha", "e" * 40),
+        ]:
+            old = read(path)
+            save(path, {**old, key: v})
+            if key == "git_sha":
+                rt = other / "runtime.json"
+                save(rt, {**read(rt), key: v})
+            with self.assertRaises(ValueError):
+                summarize(self.plan, [self.folder, other])
+            save(path, old)
+
+    def test_table(self):
+        b = {s: dict(success=s < 60 or 72 <= s < 80) for s in range(100)}
+        c = {s: dict(success=s < 72) for s in range(100)}
+        t = paired(b, c)
+        self.assertEqual(
+            [t[k] for k in ("a", "b", "c", "d", "baseline", "candidate", "delta_pp")],
+            [60, 12, 8, 20, 0.68, 0.72, 4],
+        )
+        self.assertAlmostEqual(t["mcnemar_exact"], 0.5034446716308594)
+        self.assertEqual(paired(b, b)["mcnemar_exact"], 1)
+        self.assertEqual(t, paired(b, c))
+        print("synthetic table", t)
+
+    def test_plans(self):
+        self.assertEqual([len(build(s)["runs"]) for s in ("L", "D1")], [10, 50])
+        draws = [None, [2, 4]] * 5
+        self.assertIn(None, schedule(draws))
+        for split, n in [("D2", 80), ("H", 200)]:
+            with self.assertRaises(ValueError):
+                build(split)
+            freeze = dict(
+                candidate="Mid",
+                split=split,
+                frozen=True,
+                git_sha="f" * 40,
+                patch_sha256="c" * 64,
+                environment_sha256="b" * 64,
+                analysis_sha256="d" * 64,
+                policy_sha256="e" * 64,
+                seed_list_sha256=digest(SEEDS[split]),
+                holdout_sha256=H_HASH,
+                schedule=schedule(draws),
+                d1_interventions=draws,
+                pace_threshold=0.01,
+                calibration_sha256="f" * 64,
+            )
+            from experiments.transfer_events.plan import freeze_inputs
+
+            freeze.update(freeze_inputs(split))
+            with self.assertRaises(ValueError):
+                build(split, dict(freeze, analysis_sha256="0" * 64))
+            p = build(split, freeze)
+            verify_plan(p)
+            self.assertEqual(len(p["runs"]), n)
+            if split == "H":
+                self.assertEqual([j["method"] for j in p["runs"][:4]], ["F15", "Mid", "Mid", "F15"])
+            p["runs"].pop()
+            with self.assertRaises(ValueError):
+                verify_plan(p)
+
+    def test_notebook_static_only(self):
+        nb = read(ROOT / "notebooks/arx_g4.ipynb")
+        self.assertEqual(len(nb["cells"]), 8)
+        for i, cell in enumerate(nb["cells"]):
+            if not i:
+                self.assertEqual(cell["cell_type"], "markdown")
+                continue
+            self.assertIsNone(cell["execution_count"])
+            self.assertEqual(cell["outputs"], [])
+            code = "".join(cell["source"])
+            tree = ast.parse(code)
+            if i == 1:
+                values = {
+                    n.targets[0].id: ast.literal_eval(n.value)
+                    for n in tree.body
+                    if isinstance(n, ast.Assign)
+                }
+                self.assertEqual(
+                    values,
+                    dict(
+                        enabled=False,
+                        stage="NONE",
+                        seeds=[],
+                        max_cu=0,
+                        max_minutes=0,
+                        max_runs=0,
+                        renderer_verified=False,
+                    ),
+                )
+            if 2 <= i <= 6:
+                self.assertIn("step(", code)
+            self.assertNotRegex(
+                code,
+                r"hf_[A-Za-z0-9]{12}|https?://|drive.mount|google.colab|pip install|/Users/|connect\(",
+            )
+
+    def test_guard(self):
+        cfg = read(ROOT / "experiments/transfer_events/configs/pilot.example.json")
+        with self.assertRaises(ValueError):
+            guard(cfg)
+        cfg.update(
+            enabled=True,
+            stage="PILOT",
+            seeds=[0],
+            max_runs=1,
+            max_minutes=10,
+            max_cu=1,
+            cu_rate=12,
+            reserve_s=1,
+            episode_s=2,
+            disk_gib=1,
+            allocation_start=time.time(),
+            operator="test",
+            image="fixture",
+            git_sha="f" * 40,
+            patch_sha256="f" * 64,
+            sources=["fixture"],
+            dedicated=True,
+            run_id="test",
+            store=str(self.root),
+        )
+        self.assertAlmostEqual(guard(cfg), 300, delta=1)
+        for k, v in [
+            ("seeds", [5]),
+            ("seeds", [2026122200]),
+            ("stage", "H"),
+            ("cu_rate", 0),
+            ("max_cu", float("nan")),
+            ("max_runs", 3),
+        ]:
+            with self.assertRaises(ValueError):
+                guard({**cfg, k: v})
+
+    def test_timeout(self):
+        process = Mock()
+        process.poll.return_value = None
+        with self.assertRaises(TimeoutError):
+            wait_ready(process, self.root, 0, Mock())
+        process.wait.side_effect = [subprocess.TimeoutExpired("fake", 1), 0]
+        stop(process)
+        process.kill.assert_called_once()
+
+    def test_resume(self):
+        dest = self.root / "private"
+        dest.mkdir()
+        (dest / "run-01").mkdir()
+        package(self.folder, dest, "run-02", False)
+        self.assertIsNone(resume(dest, "run"))
+        folder, _ = fixture(self.root, self.plan, self.job, 3)
+        package(folder, dest, "run-03", True, {"success": False})
+        self.assertFalse(resume(dest, "run")["record"]["success"])
+        self.assertIsNone(resume(dest, "changed"))
+        (dest / "run-03/result.tar.gz").write_bytes(b"bad")
+        with self.assertRaises(ValueError):
+            resume(dest, "run")
+
+    def test_full_development_batch(self):
+        roots = [self.folder] + [fixture(self.root, self.plan, j)[0] for j in self.plan["runs"][1:]]
+        summary = summarize(self.plan, roots)
+        self.assertEqual(summary["valid"], 50)
+        self.assertIsNone(summary["candidate"])
+        self.assertEqual(summary["coincidence"], 1)
+        self.assertEqual(summary["pairs"]["Early"]["success"]["a"], 10)
+
+    def test_limit_and_tick_conflict(self):
+        import shutil
+
+        out = self.out
+        src = out / "predictions/query-000.npz"
+        agent = Controller(Config())
+        x = np.zeros((50, 14))
+        with (out / "decisions.jsonl").open("w") as log:
+            for i in range(40):
+                if i:
+                    shutil.copyfile(src, src.with_name(f"query-{i:03d}.npz"))
+                d = agent.commit(x[0], x[:15], agent.choose(x[0], x, 600 - i * 15), i == 39)
+                d.update(action_start=i * 15, inference_ms=1, prediction_sha256=sha(src))
+                log.write(json.dumps(d) + "\n")
+        p = out / "complete.json"
+        r = read(p)
+        r.update(
+            actions=600,
+            queries=40,
+            native_success=False,
+            native_eval_success=False,
+            stop_reason="native_step_limit",
+            physics_ticks=600,
+        )
+        save(p, r)
+        path = self.folder / "native-summary.json"
+        (row,) = read(path)
+        row.update(
+            actions=600, queries=40, stop_reason="native_step_limit", official_check_success=False
+        )
+        save(path, [row])
+        path = out / "physics.jsonl"
+        frame = json.loads(path.read_text().splitlines()[0])
+        path.write_text(
+            "".join(
+                json.dumps(
+                    dict(
+                        frame,
+                        tick=i,
+                        action_index=i - 1 if i else None,
+                        query_index=(i - 1) // 15 if i else None,
+                        native_success=(i == 250),
+                    )
+                )
+                + "\n"
+                for i in range(601)
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "first=250"):
+            validate(self.folder, self.plan, self.job)
+        path.write_text(path.read_text().replace('"native_success": true', '"native_success": false'))
+        self.assertIs(validate(self.folder, self.plan, self.job)["success"], False)
+        r["actions"] = 599
+        row["actions"] = 599
+        save(p, r)
+        save(self.folder / "native-summary.json", [row])
+        with self.assertRaisesRegex(ValueError, "invalid stop"):
+            validate(self.folder, self.plan, self.job)
+
+    def test_contact_semantics(self):
+        from experiments.transfer_events.summarize_pairs import physics
+
+        path = self.root / "ticks.jsonl"
+        frames = []
+        for tick in range(101):
+            left = tick < 51
+            frames.append(
+                dict(
+                    tick=tick,
+                    native_success=False,
+                    action_index=0,
+                    query_index=0,
+                    bilateral=[left, not left],
+                    contacts=[],
+                    support_contact=False,
+                    lift_mm=30,
+                )
+            )
+
+        def check():
+            path.write_text("".join(json.dumps(frame) + "\n" for frame in frames))
+            return physics(path, 0.004)[2:4]
+
+        self.assertEqual(check(), (True, True))
+        frames[77]["contacts"] = [dict(role=["left", "wrist"])]
+        self.assertEqual(check(), (True, False))
+        for f in frames:
+            f["support_contact"] = True
+        self.assertEqual(check(), (False, False))
+
+    def test_stages_and_timeout_without_service(self):
+        from experiments.transfer_events.pilot import Pilot
+
+        pilot = object.__new__(Pilot)
+        pilot.cfg = dict(stage="PILOT", seeds=[0, 3, 5], episode_s=1)
+        pilot.left = Mock(return_value=1)
+        pilot.records = {}
+        for seed in (3, 5, 6, 2026122200):
+            with self.assertRaises(ValueError):
+                pilot.episode(seed)
+        process = Mock()
+        process.poll.return_value = 1
+        handshake = Mock()
+        with self.assertRaisesRegex(ValueError, "exited"):
+            wait_ready(process, self.root, 1, handshake)
+        handshake.assert_not_called()

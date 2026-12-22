@@ -1,0 +1,33 @@
+{
+  "core_sha256": "2681dc9221ae41852cbfb1bde20bea869e111e32d72e2bab3996777593b0e56e",
+  "calibration_sha256": "930fa22b1621bef85ac22a5f1f628503eabebda59e6d72504190134298dcca33",
+  "scipy": "1.16.3",
+  "source": "Aloha 0-49 state14 float64",
+  "dashboard": "1733218cd4dfced7fdceab1647f68b4c5b6d4fe8e429972f54764556745a0385",
+  "config": {
+    "fps": 50.0,
+    "min_distance": 10,
+    "smoothing_window": 11,
+    "polynomial_order": 3
+  },
+  "arms": [
+    "0:6",
+    "7:13"
+  ],
+  "max_horizon": 15,
+  "threshold": 0.01287040273731512,
+  "percentile": 5,
+  "num_episodes_analyzed": 50,
+  "num_episodes_skipped_short": 0,
+  "num_segments_analyzed": 403,
+  "peak_height_mean": 3.3273695900084745,
+  "peak_height_std": 2.6339284599125627,
+  "peak_height_min": 0.006971865697928225,
+  "peak_height_max": 8.768205840092973,
+  "peak_height_p5": 0.01287040273731512,
+  "peak_height_p10": 0.015554966845233071,
+  "peak_height_p25": 0.13632376894439097,
+  "peak_height_p50": 2.9001710848082025,
+  "peak_height_p75": 6.007252205568566,
+  "peak_height_p90": 7.337479356254966
+}

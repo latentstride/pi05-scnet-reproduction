@@ -33,7 +33,7 @@ def write(path, value):
     tmp.replace(path)
 
 
-def main():
+def main(controller=None, argv=None, probe=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('root', type=Path)
     parser.add_argument('out', type=Path)
@@ -44,11 +44,13 @@ def main():
     parser.add_argument('--chunk-k', type=int, choices=(4,8,15,25),
                         default=int(os.environ.get('ACTION_CHUNK_K', '15')))
     parser.add_argument('--max-actions', type=int, default=600)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     pace = required_path(args.pace_dir, 'PI05_PACE_DIR', parser, '--pace-dir')
     configure_imports(args.runtime_root)
     import numpy as np
     chunk = args.chunk_k
+    if controller is not None and (chunk != 15 or args.max_actions != 600):
+        parser.error('transfer protocol requires K15 ceiling and 600 actions')
     if args.max_actions <= 0:
         parser.error('--max-actions must be positive')
     args.out.mkdir(parents=True, exist_ok=False)
@@ -132,6 +134,9 @@ def main():
                   gravity_compensation='all physics steps including initialization',
                   max_lift_mm=0., max_bilateral_lift_mm=0., grasped=False,
                   transferred_to_right=False, placed=False, actions=0, queries=0)
+    if controller is not None:
+        result.update(method=controller.config.method,
+                      execution='RoboTwin qpos/TOPP H50 ' + controller.config.method)
     write(out / 'progress.json', result)
     try:
         random.seed(args.seed)
@@ -152,6 +157,7 @@ def main():
                         pace / 'envs/robot/robot.py', pace / 'envs/robot/planner.py',
                         asset / 'config.yml', asset / 'X5A.urdf']
         write(out / 'setup.json', dict(settings=settings, initial_block_pose=np.r_[block.get_pose().p, block.get_pose().q],
+              initial_target_pose=np.r_[target.get_pose().p, target.get_pose().q],
               initial_drive=np.array(env.robot.get_left_arm_jointState()+env.robot.get_right_arm_jointState()),
               initial_qpos=[e.get_qpos() for e in (env.robot.left_entity, env.robot.right_entity)],
               dt=dt, native_step_limit=env.step_lim, finger_ids=fingers,
@@ -231,6 +237,10 @@ def main():
                 video.append_data(env.get_obs()['observation']['head_camera']['rgb'])
         clock.observer = sample
         sample()
+        if probe is not None:
+            probe(native_observation(obs), env, out, video, current)
+            result.update(status='probe_only', physics_ticks=clock.tick-step0)
+            return
         with connect('ws://127.0.0.1:'+str(args.port), compression=None, max_size=32*1024**2,
                      proxy=None, ping_interval=None, open_timeout=30) as socket:
             metadata = msgpack_numpy.unpackb(socket.recv(timeout=30))
@@ -239,10 +249,13 @@ def main():
             predictions.mkdir()
             while env.take_action_cnt < env.step_lim and not env.eval_success:
                 q = result['queries']
+                observed = time.monotonic()
                 obs = env.get_obs()
                 request = dict(native_observation(obs), query_index=q)
+                started = time.monotonic()
                 socket.send(msgpack_numpy.packb(request))
                 reply = socket.recv(timeout=300)
+                inference_ms = (time.monotonic()-started)*1000
                 if isinstance(reply, str):
                     raise RuntimeError(reply)
                 actions = np.asarray(msgpack_numpy.unpackb(reply)['actions'])
@@ -253,6 +266,10 @@ def main():
                                     **{cam:rgb for cam,rgb in request['images'].items()})
                 result['queries'] += 1
                 current['query_index'] = q
+                start = env.take_action_cnt
+                if controller is not None:
+                    decision = controller.choose(request['state'], actions, env.step_lim-start)
+                    chunk = decision.k
                 for row in actions[:chunk]:
                     if env.take_action_cnt >= env.step_lim or env.eval_success:
                         break
@@ -264,6 +281,15 @@ def main():
                     # presented as real-time playback of the variable TOPP dt.
                     if not dense_video:
                         video.append_data(env.get_obs()['observation']['head_camera']['rgb'])
+                if controller is not None:
+                    count = env.take_action_cnt-start
+                    record = controller.commit(request['state'], actions[:count], decision,
+                                               bool(env.eval_success or env.take_action_cnt >= env.step_lim))
+                    record.update(action_start=start, obs_time=observed, inference_ms=inference_ms,
+                                  prediction_sha256=hashlib.sha256(
+                                      (predictions / f'query-{q:03d}.npz').read_bytes()).hexdigest())
+                    with (out / 'decisions.jsonl').open('a') as journal:
+                        journal.write(json.dumps(record, default=serial)+'\n')
                 result.update(status='running', physics_ticks=clock.tick-step0,
                               longest_bilateral_s=longest)
                 write(out / 'progress.json', result)

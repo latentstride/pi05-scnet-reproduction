@@ -20,11 +20,15 @@ from experiments.transfer_events.common import (
     sha,
 )
 from experiments.transfer_events.pilot import (
+    L_SEEDS,
+    Pilot,
     guard,
     package,
     pilot_detector,
+    resolve_session_config,
     resume,
     stop,
+    verify_probe,
     wait_ready,
 )
 from experiments.transfer_events.plan import SEEDS, build, freeze_inputs, schedule, verify_plan
@@ -658,3 +662,92 @@ class Receipts(unittest.TestCase):
                     self.assertEqual(d2_dec.reason, "used")
                 else:
                     self.assertIsNone(receipt["intervention"])
+
+    def test_l_stage_guard_resolve_probe_and_finish(self):
+        tpl = read(ROOT / "experiments/transfer_events/configs/pilot.example.json")
+        store = self.root / "l_store"
+        tpl.update(
+            cu_rate=10,
+            reserve_s=60,
+            episode_s=300,
+            disk_gib=10,
+            operator="tester",
+            dedicated=True,
+            sources=["approved"],
+            store=str(store),
+            run_id="l_stage_test",
+            image="colab-g4",
+        )
+        approval = self.root / "approval.json"
+        save(approval, tpl)
+
+        # 3-parameter one-click resolution for stage="L" auto-expands all 10 L seeds & budget
+        cfg = resolve_session_config(True, "L", 30, 0, approval_path=approval)
+        self.assertEqual(cfg["seeds"], L_SEEDS)
+        self.assertEqual(cfg["max_runs"], 10)
+        self.assertAlmostEqual(cfg["max_minutes"], 180.0)
+        self.assertEqual(cfg["detector"], "stable")
+        self.assertGreater(guard(cfg), cfg["reserve_s"])
+        # Idempotent under repeated step() re-check with reference=cfg
+        self.assertEqual(resolve_session_config(True, "L", 30, 0, approval_path=approval, reference=cfg), cfg)
+        # Disallowed stages and tampered explicit approval remain blocked
+        with self.assertRaises(ValueError):
+            resolve_session_config(True, "H", 30, 0, approval_path=approval)
+        with self.assertRaises(ValueError):
+            guard({**cfg, "seeds": list(reversed(L_SEEDS))})
+        explicit = dict(cfg, max_cu=20, max_minutes=120)
+        save(approval, explicit)
+        with self.assertRaisesRegex(ValueError, "授权不匹配"):
+            resolve_session_config(True, "L", 30, 0, approval_path=approval)
+
+        # Automated probe verifier
+        probe_root = self.root / "probe_check"
+        (probe_root / "probe").mkdir(parents=True)
+        save(probe_root / "jax.json", dict(backend="gpu", device="RTX PRO 6000"))
+        save(
+            probe_root / "probe/cameras.json",
+            {k: dict(std=12.5, black=0.01) for k in CAMERAS},
+        )
+        save(probe_root / "probe/complete.json", dict(status="probe_only", physics_ticks=50))
+        (probe_root / "probe/head.mp4").write_bytes(b"0000ftyp_probe")
+        self.assertTrue(verify_probe(probe_root))
+        save(probe_root / "jax.json", dict(backend="cpu", device="cpu"))
+        with self.assertRaises(ValueError):
+            verify_probe(probe_root)
+
+        # Pilot.finish() automatically runs summarize_pairs + audit_l_stage_predictions & copies reports
+        run_root = self.root / "l_run_root"
+        plan = build("L", detector="stable")
+        job0 = plan["runs"][0]
+        folder0, _ = fixture(run_root / "L", plan, job0)
+        # Ensure L/F15/<attempt> layout matches Pilot.episode
+        rec0 = validate(folder0, plan, job0)
+
+        pilot = object.__new__(Pilot)
+        pilot.cfg = cfg
+        pilot.plan = plan
+        pilot.root = run_root
+        pilot.store = store / cfg["run_id"]
+        pilot.store.mkdir(parents=True, exist_ok=True)
+        pilot.process = None
+        pilot.monitor = None
+        pilot.closed = False
+        pilot.timer = Mock()
+        pilot.records = {0: rec0}
+        pilot.discrepancies = {}
+        pilot.report_paths = {}
+
+        reports = pilot.finish()
+        for key in ("plan", "summary", "diagnostics_json", "diagnostics_md", "pilot_report"):
+            self.assertTrue(Path(reports[key]).is_file(), key)
+        for name in (
+            "pilot_report.md",
+            "L-plan.json",
+            "l_stage_summary.json",
+            "l_stage_diagnostics.json",
+            "l_stage_diagnostics.md",
+        ):
+            self.assertTrue((pilot.store / "reports" / name).is_file(), name)
+        diag = read(pilot.store / "reports/l_stage_diagnostics.json")
+        self.assertEqual(diag["episodes_count"], 1)
+        self.assertEqual(diag["seeds"], [0])

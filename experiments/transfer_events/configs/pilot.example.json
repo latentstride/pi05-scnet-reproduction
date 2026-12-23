@@ -24,5 +24,8 @@
   "OPENPI_DIR": "/content/arx/Openpi-PACE",
   "PI05_PACE_DIR": "/content/arx/PACE",
   "PI05_BASE_PARAMS": "/content/arx/base/handover_block/params",
-  "HF_MODEL": "/content/arx/ema2000"
+  "HF_MODEL": "/content/arx/ema2000",
+  "auto_fetch_weights": false,
+  "base_repo": "",
+  "ema_repo": ""
 }

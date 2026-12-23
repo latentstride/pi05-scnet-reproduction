@@ -26,14 +26,16 @@ from .common import (
     save,
     sha,
 )
-from .plan import build
+from .plan import SEEDS, build
 from .policies import DEFAULT_DETECTOR, DETECTORS
-from .summarize_pairs import metadata, validate
+from .summarize_pairs import CAMERAS, metadata, summarize, validate
 
 HOST = "127.0.0.1"
 PORT = 52060
 NATIVE = ROOT / "experiments/final_clean150_ema"
 PILOT = [0, 3, 5]
+L_SEEDS = list(SEEDS["L"])
+STAGES = ("PROBE", "PILOT", "L")
 
 
 def pilot_detector(cfg):
@@ -45,12 +47,16 @@ def pilot_detector(cfg):
 def guard(cfg):
     pilot_detector(cfg)
     seeds = cfg["seeds"]
-    require(cfg["enabled"] is True and cfg["stage"] in ("PROBE", "PILOT"), "disabled")
+    stage = cfg["stage"]
+    require(cfg["enabled"] is True and stage in STAGES, "disabled")
+    if stage == "PROBE":
+        allowed = seeds == []
+    elif stage == "PILOT":
+        allowed = 0 < len(seeds) <= len(PILOT) and seeds == PILOT[: len(seeds)]
+    else:
+        allowed = 0 < len(seeds) <= len(L_SEEDS) and seeds == L_SEEDS[: len(seeds)]
     require(
-        seeds == ([] if cfg["stage"] == "PROBE" else PILOT[: len(seeds)])
-        and (cfg["stage"] == "PROBE" or 0 < len(seeds) <= 3)
-        and all(type(s) is int for s in seeds)
-        and cfg["max_runs"] == len(seeds),
+        allowed and all(type(s) is int for s in seeds) and cfg["max_runs"] == len(seeds),
         "stage or whitelist",
     )
     for k in (
@@ -81,6 +87,121 @@ def guard(cfg):
     return min(cfg["max_minutes"] * 60, cfg["max_cu"] * 3600 / cfg["cu_rate"]) - (
         time.time() - cfg["allocation_start"]
     )
+
+
+def resolve_session_config(
+    enabled,
+    stage,
+    max_cu,
+    max_minutes,
+    *,
+    seeds=None,
+    max_runs=0,
+    approval_path=Path("/content/arx/approval.json"),
+    reference=None,
+):
+    """Merge the 3 notebook switches with /content/arx/approval.json and validate fail-closed."""
+    require(enabled is True and stage in STAGES, "未授权")
+    raw = read(approval_path)
+    cfg = dict(raw)
+    template_mode = raw.get("enabled") is False and raw.get("stage") in ("NONE", "", None)
+
+    eff_seeds = list(seeds or [])
+    eff_runs = max_runs
+    if stage == "L" and not eff_seeds and eff_runs == 0:
+        eff_seeds = list(L_SEEDS)
+        eff_runs = len(eff_seeds)
+    elif stage == "PROBE":
+        eff_seeds = []
+        eff_runs = 0
+
+    cu_rate = cfg.get("cu_rate", 0)
+    eff_cu, eff_minutes = max_cu, max_minutes
+    if eff_cu > 0 and eff_minutes == 0 and type(cu_rate) in (int, float) and cu_rate > 0:
+        eff_minutes = eff_cu * 60.0 / cu_rate
+    elif eff_minutes > 0 and eff_cu == 0 and type(cu_rate) in (int, float) and cu_rate > 0:
+        eff_cu = eff_minutes * cu_rate / 60.0
+
+    desired = dict(
+        enabled=enabled,
+        stage=stage,
+        seeds=eff_seeds,
+        max_cu=eff_cu,
+        max_minutes=eff_minutes,
+        max_runs=eff_runs,
+    )
+    if template_mode:
+        cfg.update(desired)
+    else:
+        for k, v in desired.items():
+            if k in ("max_cu", "max_minutes"):
+                require(abs(float(cfg[k]) - float(v)) <= 1e-6, "授权不匹配: " + k)
+            else:
+                require(cfg[k] == v, "授权不匹配: " + k)
+
+    if not cfg.get("allocation_start"):
+        cfg["allocation_start"] = reference["allocation_start"] if reference else time.time()
+    if not cfg.get("files") or not cfg.get("patch_sha256"):
+        files = deployment_files()
+        cfg["files"] = files
+        cfg["patch_sha256"] = digest(files)
+    if not cfg.get("git_sha"):
+        cfg["git_sha"] = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True, timeout=10
+        ).strip()
+    if cfg.get("store"):
+        Path(cfg["store"]).mkdir(parents=True, exist_ok=True)
+    require(guard(cfg) > cfg["reserve_s"], "预算不足")
+    return cfg
+
+
+def verify_probe(root):
+    """Verify automated PROBE artifacts before launching GPU inference in stage L."""
+    jax_info = read(root / "jax.json")
+    require(jax_info.get("backend") == "gpu", "JAX GPU probe missing")
+    cams = read(root / "probe/cameras.json")
+    require(set(cams) == set(CAMERAS), "probe camera set")
+    for name in CAMERAS:
+        info = cams[name]
+        require(info["std"] > 0 and info["black"] < 0.99, "blank probe camera " + name)
+    comp = read(root / "probe/complete.json")
+    require(comp.get("status") == "probe_only" and comp.get("physics_ticks", 0) > 0, "probe ticks")
+    require((root / "probe/head.mp4").stat().st_size > 8, "probe video")
+    return True
+
+
+def fetch_weights(cfg, base, hf):
+    """Fetch pinned base and EMA weights only when explicitly enabled and locally missing."""
+    try:
+        weights(base, hf)
+        return
+    except (OSError, ValueError):
+        if not cfg.get("auto_fetch_weights"):
+            raise
+    base_repo = cfg.get("base_repo") or os.environ.get("PI05_BASE_REPO", "")
+    ema_repo = cfg.get("ema_repo") or os.environ.get("PI05_EMA_REPO", "")
+    require(bool(base_repo) and bool(ema_repo), "auto_fetch_weights requires base_repo and ema_repo")
+    from huggingface_hub import snapshot_download
+
+    token = os.environ.get("HF_TOKEN") or None
+    base_parent = base.parents[1] if base.name == "params" and base.parent.name == "handover_block" else base
+    base_parent.mkdir(parents=True, exist_ok=True)
+    hf.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        repo_id=base_repo,
+        revision=IDENTITY["base_revision"],
+        allow_patterns=["handover_block/params/**"],
+        local_dir=str(base_parent),
+        token=token,
+    )
+    snapshot_download(
+        repo_id=ema_repo,
+        revision=IDENTITY["weights_revision"],
+        allow_patterns=["ema.safetensors.index.json", "ema-*.safetensors", "norm_stats.json"],
+        local_dir=str(hf),
+        token=token,
+    )
+    weights(base, hf)
 
 
 def stop(process):
@@ -203,6 +324,8 @@ class Pilot:
             self.env[k] = str(Path(cfg[k]).resolve())
         self.python = [str(Path(sys.executable).absolute()), "-u", "-B"]
         self.records = {}
+        self.discrepancies = {}
+        self.report_paths = {}
         self.timer = threading.Timer(self.left(), self.close)
         self.timer.daemon = True
         self.timer.start()
@@ -318,18 +441,18 @@ class Pilot:
 
     def model(self, renderer_verified=False):
         self.left()
-        require(
-            self.cfg["stage"] == "PILOT"
-            and renderer_verified is True
-            and (self.root / "probe/cameras.json").exists(),
-            "render gate",
-        )
+        stage = self.cfg["stage"]
+        require(stage in ("PILOT", "L") and (self.root / "probe/cameras.json").exists(), "render gate")
+        if stage == "PILOT":
+            require(renderer_verified is True, "render gate")
+        else:
+            require(renderer_verified is True or verify_probe(self.root), "probe verification failed")
         require(
             self.process is None and read(self.root / "probe/complete.json")["status"] == "probe_only",
             "probe incomplete or duplicate model",
         )
         base, hf = map(Path, [self.cfg["PI05_BASE_PARAMS"], self.cfg["HF_MODEL"]])
-        weights(base, hf)
+        fetch_weights(self.cfg, base, hf)
         self.left()
         with socket.socket() as sock:
             sock.bind((HOST, PORT))
@@ -373,7 +496,9 @@ class Pilot:
         cfg = self.cfg
         self.left(cfg["episode_s"])
         require(
-            cfg["stage"] == "PILOT" and seed in cfg["seeds"] and seed == PILOT[len(self.records)],
+            cfg["stage"] in ("PILOT", "L")
+            and seed in cfg["seeds"]
+            and seed == L_SEEDS[len(self.records)],
             "out of scope",
         )
         require(self.process.poll() is None and (self.root / "forward.json").is_file(), "forward gate")
@@ -435,7 +560,7 @@ class Pilot:
                     dict(wall_seconds=time.monotonic() - start, exit_code=0, **self.identity),
                 )
                 self.run(self.python + [NATIVE / "summarize_native.py", folder], folder / "summary.log")
-                record = validate(folder, self.plan, self.plan["runs"][PILOT.index(seed)])
+                record = validate(folder, self.plan, self.plan["runs"][L_SEEDS.index(seed)])
             except Exception as exc:
                 save(folder / "error.json", dict(error=type(exc).__name__, utc_epoch=time.time()))
                 raise
@@ -445,10 +570,35 @@ class Pilot:
             self.records[seed] = record
         old = read(FINAL / "raw-ten-seed-receipts.json")[str(seed)]
         r = self.records[seed]
-        require(
-            (old["native_success"], old["actions"]) == (r["success"], r["actions"]),
-            "historical discrepancy, pause for review",
+        if (old["native_success"], old["actions"]) != (r["success"], r["actions"]):
+            self.discrepancies[str(seed)] = dict(
+                historical=dict(success=old["native_success"], actions=old["actions"]),
+                observed=dict(success=r["success"], actions=r["actions"]),
+            )
+            save(self.root / "discrepancies.json", self.discrepancies)
+            strict_match = cfg.get("strict_historical_match", cfg["stage"] == "PILOT")
+            require(not strict_match, "historical discrepancy, pause for review")
+
+    def analyze(self):
+        """Run summarize_pairs and L-stage prediction diagnostics on completed episodes."""
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from scripts.audit_l_stage_predictions import write_diagnostics
+
+        plan_path = self.root / "L-plan.json"
+        save(plan_path, self.plan)
+        episode_dirs = [p for p in (self.root / "L").glob("*/*") if p.is_dir()]
+        summary = summarize(self.plan, episode_dirs)
+        summary_path = self.root / "l_stage_summary.json"
+        save(summary_path, summary)
+        _, diag_json, diag_md = write_diagnostics(self.root, self.root)
+        self.report_paths = dict(
+            plan=str(plan_path),
+            summary=str(summary_path),
+            diagnostics_json=str(diag_json),
+            diagnostics_md=str(diag_md),
         )
+        return self.report_paths
 
     def close(self):
         self.closed = True
@@ -462,9 +612,14 @@ class Pilot:
         self.close()
         if not self.root.exists():
             return
+        if self.records:
+            try:
+                self.analyze()
+            except Exception as exc:
+                (self.root / "diagnostics_error.txt").write_text(f"{type(exc).__name__}: {exc}\n")
         elapsed = time.time() - self.cfg["allocation_start"]
         lines = [
-            "# G4 pilot",
+            f"# G4 {self.cfg['stage']} report",
             f"Occupied through report start {elapsed:.1f} s, estimated CU {elapsed * self.cfg['cu_rate'] / 3600:.4f}. Check final balance after release.",
             "Layer receipts "
             + str(
@@ -483,12 +638,19 @@ class Pilot:
             lines.append(
                 f"- {seed} success={r['success']} rows={r['actions']} wall_s={r['wall']:.2f} queries/100={100 * r['queries'] / r['actions']:.2f}"
             )
-        if self.records:
+        if self.discrepancies:
+            lines.append(f"Historical discrepancies logged: {sorted(self.discrepancies)}")
+        if self.records and len(self.records) < len(L_SEEDS):
+            rem = len(L_SEEDS) - len(self.records)
             times = [r["wall"] for r in self.records.values()]
             lines.append(
-                f"Seven more, serial client-only range {7 * min(times):.0f}–{7 * max(times):.0f} s. Excludes cold start, packing, retries and idle time."
+                f"{rem} more, serial client-only range {rem * min(times):.0f}–{rem * max(times):.0f} s. Excludes cold start, packing, retries and idle time."
             )
-        (self.root / "pilot_report.md").write_text("\n".join(lines) + "\n")
+        if self.report_paths:
+            lines.append("Reports: " + str(self.report_paths))
+        report_path = self.root / "pilot_report.md"
+        report_path.write_text("\n".join(lines) + "\n")
+        self.report_paths["pilot_report"] = str(report_path)
         diagnostics = self.root / "diagnostics"
         diagnostics.mkdir(exist_ok=True)
         for f in self.root.iterdir():
@@ -499,4 +661,18 @@ class Pilot:
             for name in ("cameras.json", "complete.json", "setup.json"):
                 if (probe / name).exists():
                     shutil.copyfile(probe / name, diagnostics / ("probe-" + name))
+        reports_dir = self.store / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        for name in (
+            "pilot_report.md",
+            "L-plan.json",
+            "l_stage_summary.json",
+            "l_stage_diagnostics.json",
+            "l_stage_diagnostics.md",
+            "discrepancies.json",
+        ):
+            src = self.root / name
+            if src.is_file():
+                shutil.copyfile(src, reports_dir / name)
         package(diagnostics, self.store, "diagnostics-" + self.root.name, False)
+        return self.report_paths

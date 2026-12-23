@@ -36,6 +36,7 @@ NATIVE = ROOT / "experiments/final_clean150_ema"
 PILOT = [0, 3, 5]
 L_SEEDS = list(SEEDS["L"])
 STAGES = ("PROBE", "PILOT", "L")
+SUPPORTED_GPUS = ("RTX PRO 6000", "A100")
 
 
 def pilot_detector(cfg):
@@ -313,7 +314,12 @@ class Pilot:
                 "PYTHONPATH",
                 "VIRTUAL_ENV",
                 "VK_ICD_FILENAMES",
+                "__EGL_VENDOR_LIBRARY_FILENAMES",
                 "XDG_RUNTIME_DIR",
+                "XDG_CACHE_HOME",
+                "OPENPI_DATA_HOME",
+                "HF_HOME",
+                "JAX_COMPILATION_CACHE_DIR",
                 "CUDA_VISIBLE_DEVICES",
             )
         }
@@ -322,6 +328,16 @@ class Pilot:
         )
         for k in ("PI05_RUNTIME_ROOT", "PI05_PACE_DIR"):
             self.env[k] = str(Path(cfg[k]).resolve())
+        openpi_dir = Path(cfg["OPENPI_DIR"]).resolve()
+        extra_paths = [
+            str(Path(self.env["PI05_RUNTIME_ROOT"])),
+            str(openpi_dir / "src"),
+            str(openpi_dir / "packages/openpi-client/src"),
+            str(Path(self.env["PI05_PACE_DIR"]) / "pace/src"),
+        ]
+        if self.env.get("PYTHONPATH"):
+            extra_paths.append(self.env["PYTHONPATH"])
+        self.env["PYTHONPATH"] = os.pathsep.join(extra_paths)
         self.python = [str(Path(sys.executable).absolute()), "-u", "-B"]
         self.records = {}
         self.discrepancies = {}
@@ -362,7 +378,8 @@ class Pilot:
         )
         gpu = (self.root / "gpu.log").read_text().strip()
         require(
-            len(gpu.splitlines()) == 1 and "RTX PRO 6000" in gpu and "Blackwell" in gpu, "unexpected GPU"
+            len(gpu.splitlines()) == 1 and any(tag in gpu for tag in SUPPORTED_GPUS),
+            "unexpected GPU: " + gpu,
         )
         self.run(
             self.python + ["-m", "pip", "--disable-pip-version-check", "list", "--format=json"],
@@ -430,7 +447,8 @@ class Pilot:
             checked(Path(self.env["PI05_PACE_DIR"]) / name, h)
         if shutil.which("vulkaninfo"):
             self.run(["vulkaninfo", "--summary"], self.root / "vulkan.log")
-            require("RTX PRO 6000" in (self.root / "vulkan.log").read_text(), "Vulkan")
+            vk_text = (self.root / "vulkan.log").read_text()
+            require(any(tag in vk_text for tag in SUPPORTED_GPUS), "Vulkan")
         else:
             (self.root / "vulkan.log").write_text("Utility missing. Verify device using renderer logs.")
         for mode in ["jax", "render"]:

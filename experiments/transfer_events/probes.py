@@ -66,8 +66,8 @@ if __name__ == "__main__":
         require(
             jax.default_backend() == "gpu"
             and len(jax.devices()) == 1
-            and "6000" in jax.devices()[0].device_kind,
-            "JAX backend",
+            and any(tag in jax.devices()[0].device_kind for tag in ("6000", "A100")),
+            "JAX backend: " + str(jax.devices()),
         )
         x = jnp.ones((8, 8))
         require(np.isfinite(np.array((x @ x).block_until_ready())).all(), "JAX compute")

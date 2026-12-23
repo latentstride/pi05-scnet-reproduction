@@ -2,7 +2,7 @@
 
 2026-12-22 · experiment/transfer-events · **T0–T2 本地完成，等待确认。未进入 T3。**
 
-**T2 更新**　[抗噪优化与新增对照](noise_comparison.md) 提供当前结果、命令和新的输出位置。下文为原提交 `3229f65` 的首轮记录。旧检测器命名为 strict，新计划默认 stable，三行确认 slow3 单列。当前 transfer 测试 33 项通过，仍未进入 T3。
+**T2 更新（v1.1.0-rc.2 本地封板）**　[抗噪对照与 T2 本地封板说明](noise_comparison.md) 补齐了全组漏检归因、负例定位安全、C 组消融、独立边界崩溃曲线、短窗口 `Late` 重合统计、跨块驱动目标容差修复（`2e-3` 臂 / `1e-4` 夹爪，`strict` 保持精确）及端到端 `detector` 透传封板检查。下文为原提交 `3229f65` 的首轮记录。旧检测器命名为 strict，新计划默认 stable，三行确认 slow3 单列，`wide` 在全部正式入口拦截。仍止于 T2，未进入 T3。
 
 起点为干净的独立 Worktree。HEAD 与本地 main 当时均为 `a2ee3569d6ef1186cbd26c246dfe1bd5e3df7936`。按桌面项目详细说明与 Orca 交接版 v2.0 核对了本地 GitHub 仓库副本。全程只用本机 CPU 和现有文件。未连接 Colab、启动云端、运行真实仿真、调用模型、使用加速器、挂载 Drive、传输数据、推送或合并。未改桌面材料、原始九脚本快照、research/final_20261126、media/final-arx 或 main。
 

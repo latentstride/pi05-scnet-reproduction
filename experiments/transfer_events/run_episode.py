@@ -66,16 +66,21 @@ def virtual_episode(initial, query, config, *, budget=600, success_after=None):
     return commands, log, "official_success" if len(commands) == success_after else "native_step_limit"
 
 
-def main():
+def parse_cli(argv=None):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--method", required=True, choices=METHODS)
     parser.add_argument("--detector", choices=DETECTORS, default=DEFAULT_DETECTOR)
     parser.add_argument("--schedule", type=int, nargs=2)
     parser.add_argument("--threshold", type=float)
-    args, rest = parser.parse_known_args()
+    args, rest = parser.parse_known_args(argv)
     config = Config(
         args.method, tuple(args.schedule) if args.schedule else None, args.threshold, args.detector
     )
+    return config, rest
+
+
+def main():
+    config, rest = parse_cli()
     sys.path.insert(0, str(ROOT / "experiments/final_clean150_ema"))
     import evaluate_native
 

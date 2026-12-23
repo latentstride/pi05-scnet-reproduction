@@ -16,6 +16,7 @@ from .common import (
     checked,
     deployment_files,
     digest,
+    protocol_detector,
     read,
     require,
     sha,
@@ -88,6 +89,7 @@ def schedule(d1, random_seed=7283):
 
 
 def freeze_inputs(split, detector=DEFAULT_DETECTOR):
+    require(detector in DETECTORS, "unknown detector")
     directory = ROOT / "experiments/transfer_events"
     files = deployment_files()
     result = dict(
@@ -115,12 +117,12 @@ def validate_freeze(split, frozen, detector):
     for key in ("patch_sha256", "environment_sha256", "analysis_sha256", "policy_sha256"):
         require(re.fullmatch("[a-f0-9]{64}", frozen[key]), key)
     for field, expected in freeze_inputs(split, detector).items():
-        require(frozen[field] == expected, "frozen input mismatch " + field)
+        require(frozen.get(field) == expected, "frozen input mismatch " + field)
     if split == "H":
         require(frozen["holdout_sha256"] == H_HASH, "H hash")
     if split == "D2":
         require(frozen["schedule"] == schedule(frozen["d1_interventions"]), "M schedule mismatch")
-        Config("PACE15", threshold=frozen["pace_threshold"])
+        Config("PACE15", threshold=frozen["pace_threshold"], detector=detector)
         require(re.fullmatch("[a-f0-9]{64}", frozen["calibration_sha256"]), "calibration")
 
 
@@ -164,7 +166,7 @@ def build(split, freeze=None, *, detector=DEFAULT_DETECTOR):
 def verify_plan(plan):
     p = plan["protocol"]
     require(p["split"] in SEEDS, "unknown split")
-    expected = build(p["split"], p["freeze"], detector=p.get("detector", "strict"))
+    expected = build(p["split"], p["freeze"], detector=protocol_detector(p))
     if "detector" not in p:
         # Pre-versioned L/D1 plans used the original strict selector only.
         del expected["protocol"]["detector"]

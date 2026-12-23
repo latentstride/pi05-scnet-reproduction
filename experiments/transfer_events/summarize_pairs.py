@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .common import FINAL, TIMINGS, digest, read, require, sha
+from .common import FINAL, TIMINGS, digest, protocol_detector, read, require, sha
 from .plan import SEEDS, schedule, verify_plan
 from .policies import Config
 from .run_episode import Controller
@@ -228,7 +228,7 @@ def validate(root, plan, job):
     decisions = [json.loads(line) for line in (out / "decisions.jsonl").read_text().splitlines()]
     require(len(decisions) == q == len(list((out / "predictions").glob("*.npz"))), "query count")
     agent = Controller(
-        Config(method, job["schedule"], job["threshold"], protocol.get("detector", "strict"))
+        Config(method, job["schedule"], job["threshold"], protocol_detector(protocol))
     )
     start = 0
     commands = [setup["initial_drive"]]
@@ -253,9 +253,15 @@ def validate(root, plan, job):
         decision = agent.choose(state, actions, 600 - start)
         actual = min(decision.k, n - start)
         record = agent.commit(state, actions[:actual], decision, i == q - 1)
-        if "detector" not in protocol and "detector" not in d:
+        require(type(d.get("query_index")) is int and d["query_index"] == i, "query index")
+        require(("detector" in protocol) == ("detector" in d), "receipt detector schema")
+        if "detector" not in protocol:
             record.pop("detector")
-        require(all(record[k] == d[k] for k in record), f"prefix mismatch query {i}")
+        require(
+            all(k in d and record[k] == d[k] for k in record)
+            and ("confirmation_rows" in record) == ("confirmation_rows" in d),
+            f"prefix mismatch query {i}",
+        )
         if record["trigger_used"]:
             interventions.append([i, decision.k])
         if record.get("positions"):
@@ -373,7 +379,7 @@ def summarize(plan, roots):
     missing = [[m, s] for m, s in expected if s not in chosen[m]]
     result = dict(
         split=split,
-        detector=plan["protocol"].get("detector", "strict"),
+        detector=protocol_detector(plan["protocol"]),
         missing=missing,
         issues=issues,
         valid=sum(map(len, chosen.values())),

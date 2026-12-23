@@ -1,5 +1,6 @@
 {
   "enabled": false,
+  "detector": "stable",
   "stage": "NONE",
   "seeds": [],
   "max_runs": 0,

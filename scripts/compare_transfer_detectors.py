@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from experiments.transfer_events.common import DASH_HASH, checked, read, require, save
 from experiments.transfer_events.observations import History
 from experiments.transfer_events.policies import BENCHMARK_DETECTORS as DETECTORS
-from experiments.transfer_events.policies import Config, select_prefix
+from experiments.transfer_events.policies import _detect, detect
 from scripts.audit_transfer_events import reference
 
 SEEDS = (107, 211, 307, 401, 503)
@@ -170,13 +170,16 @@ def experts(archive):
                 yield name, 1, C - base, U - base, U <= base + 15, x, history(x, z[base - 1])
 
 
-def evaluate(cases):
+def evaluate(cases, detectors=DETECTORS):
     """TP requires the exact clean reference pair. Count wrong timing separately."""
     for idx, (kind, scale, c, r, positive, x, h) in enumerate(cases):
-        for detector in DETECTORS:
-            d = select_prefix(x[0], x[1:], h, 600, Config("Early", detector=detector))
-            predicted = d.reason == "event"
-            match = d.predicted_events == dict(c=c, r=r)
+        for detector in detectors:
+            if detector == "C":
+                reason, events, info = _detect(x[0], x[1:], h, 15, band=0.0, third=True)
+            else:
+                reason, events, info = detect(x[0], x[1:], h, 15, detector)
+            predicted = reason == "opportunity"
+            match = events == dict(c=c, r=r)
             if positive:
                 status = ("tp" if match else "shift") if predicted else "fn"
             else:
@@ -190,12 +193,12 @@ def evaluate(cases):
                 r=r,
                 positive=positive,
                 status=status,
-                reason=d.reason,
-                predicted_c=d.predicted_events.get("c"),
-                predicted_r=d.predicted_events.get("r"),
-                early=d.diagnostics["positions"].get("Early"),
-                mid=d.diagnostics["positions"].get("Mid"),
-                late=d.diagnostics["positions"].get("Late"),
+                reason="event" if predicted else reason,
+                predicted_c=events.get("c"),
+                predicted_r=events.get("r"),
+                early=info["positions"].get("Early"),
+                mid=info["positions"].get("Mid"),
+                late=info["positions"].get("Late"),
             )
 
 

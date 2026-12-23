@@ -32,6 +32,14 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
+def protocol_detector(protocol):
+    """Only pre-versioned L/D1 receipts may omit the detector."""
+    if "detector" in protocol:
+        return protocol["detector"]
+    require(protocol["split"] in ("L", "D1"), "missing frozen detector")
+    return "strict"
+
+
 def read(path):
     return json.loads(Path(path).read_text())
 

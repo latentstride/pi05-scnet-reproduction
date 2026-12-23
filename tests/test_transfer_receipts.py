@@ -14,14 +14,23 @@ from experiments.transfer_events.common import (
     H_HASH,
     ROOT,
     digest,
+    protocol_detector,
     read,
     save,
     sha,
 )
-from experiments.transfer_events.pilot import guard, package, resume, stop, wait_ready
-from experiments.transfer_events.plan import SEEDS, build, schedule, verify_plan
-from experiments.transfer_events.policies import Config
+from experiments.transfer_events.pilot import (
+    guard,
+    package,
+    pilot_detector,
+    resume,
+    stop,
+    wait_ready,
+)
+from experiments.transfer_events.plan import SEEDS, build, freeze_inputs, schedule, verify_plan
+from experiments.transfer_events.policies import ARM_INDICES, Config
 from experiments.transfer_events.run_episode import Controller
+from scripts.compare_transfer_detectors import case
 from experiments.transfer_events.summarize_pairs import (
     CAMERAS,
     paired,
@@ -504,3 +513,148 @@ class Receipts(unittest.TestCase):
         del entry["detector"]
         p.write_text(json.dumps(entry) + "\n")
         self.assertTrue(validate(self.folder, strict, strict["runs"][0])["success"])
+
+    def test_pilot_plan_and_cli_detector_guards(self):
+        cfg = read(ROOT / "experiments/transfer_events/configs/pilot.example.json")
+        self.assertEqual(cfg["detector"], "stable")
+        self.assertEqual(pilot_detector({}), "stable")
+        self.assertEqual(pilot_detector({"detector": "strict"}), "strict")
+        self.assertEqual(pilot_detector({"detector": "slow3"}), "slow3")
+        with self.assertRaises(ValueError):
+            pilot_detector({"detector": "wide"})
+        with self.assertRaises(ValueError):
+            freeze_inputs("D1", detector="wide")
+        with self.assertRaisesRegex(ValueError, "missing frozen detector"):
+            protocol_detector({"split": "D2"})
+        with self.assertRaisesRegex(ValueError, "missing frozen detector"):
+            protocol_detector({"split": "H"})
+        self.assertEqual(protocol_detector({"split": "L"}), "strict")
+        self.assertEqual(protocol_detector({"split": "D1"}), "strict")
+        proc = subprocess.run(
+            [
+                __import__("sys").executable,
+                "-B",
+                ROOT / "scripts/plan_transfer_runs.py",
+                "--split",
+                "D1",
+                "--detector",
+                "wide",
+                "--out",
+                self.root / "bad.json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse((self.root / "bad.json").exists())
+
+    def test_cross_block_drift_receipt_replay(self):
+        for detector, drift_arm, drift_grip, expected_reason, expected_k in [
+            ("stable", 1e-5, 1e-5, "event", 1),
+            ("stable", 1e-3, 0.0, "event", 1),
+            ("slow3", 1e-3, 0.0, "event", 1),
+            ("strict", 1e-5, 1e-5, "state_mismatch", 15),
+        ]:
+            with self.subTest(detector=detector, drift_arm=drift_arm, drift_grip=drift_grip):
+                plan = build("D1", detector=detector)
+                job = next(j for j in plan["runs"] if j["method"] == "Early")
+                folder, out = fixture(self.root / f"{detector}-{int(drift_arm * 1e6)}", plan, job)
+                q0_actions = np.zeros((50, 14))
+                q0_actions[:14, 13] = 0.4
+                q0_actions[14:, 13] = 0.01
+                q0_actions[:, 6] = 0.01
+                q0_state = np.zeros(14)
+                q0_state[13] = 0.4
+                q0_state[6] = 0.01
+
+                q1_full = case(1, 9)
+                q1_full[:, 6] = np.minimum(1, q1_full[:, 6] + 0.01)
+                q1_full[:, 13] = 0.01
+                q1_state = q0_actions[14].copy()
+                q1_state[list(ARM_INDICES)] += drift_arm
+                q1_state[[6, 13]] += drift_grip
+                q1_actions = q1_full[1:].copy()
+
+                img = np.zeros((240, 320, 3), np.uint8)
+                img[1] = 1
+                pred = out / "predictions"
+                p0 = pred / "query-000.npz"
+                p1 = pred / "query-001.npz"
+                np.savez_compressed(
+                    p0, state=q0_state, actions=q0_actions, **{k: img + i for i, k in enumerate(CAMERAS)}
+                )
+                np.savez_compressed(
+                    p1, state=q1_state, actions=q1_actions, **{k: img + i for i, k in enumerate(CAMERAS)}
+                )
+                setup = read(out / "setup.json")
+                setup["initial_drive"] = q0_state.tolist()
+                save(out / "setup.json", setup)
+
+                agent = Controller(Config("Early", detector=detector))
+                d0_dec = agent.choose(q0_state, q0_actions, 600)
+                r0 = agent.commit(q0_state, q0_actions[: d0_dec.k], d0_dec, False)
+                r0.update(action_start=0, inference_ms=1, prediction_sha256=sha(p0))
+                self.assertEqual(agent.history.query_index, 1)
+
+                d1_dec = agent.choose(q1_state, q1_actions, 600 - d0_dec.k)
+                self.assertEqual((d1_dec.reason, d1_dec.k), (expected_reason, expected_k))
+                r1 = agent.commit(q1_state, q1_actions[: d1_dec.k], d1_dec, False)
+                r1.update(action_start=d0_dec.k, inference_ms=1, prediction_sha256=sha(p1))
+                self.assertEqual(r1["query_index"], 1)
+
+                q2_state = q1_actions[d1_dec.k - 1].copy()
+                q2_actions = np.zeros((50, 14))
+                p2 = pred / "query-002.npz"
+                np.savez_compressed(
+                    p2, state=q2_state, actions=q2_actions, **{k: img + i for i, k in enumerate(CAMERAS)}
+                )
+                d2_dec = agent.choose(q2_state, q2_actions, 600 - d0_dec.k - d1_dec.k)
+                r2 = agent.commit(q2_state, q2_actions[:2], d2_dec, True)
+                r2.update(action_start=d0_dec.k + d1_dec.k, inference_ms=1, prediction_sha256=sha(p2))
+                self.assertEqual(r2["query_index"], 2)
+                total_actions = d0_dec.k + d1_dec.k + 2
+                (out / "decisions.jsonl").write_text(
+                    "".join(json.dumps(r) + "\n" for r in (r0, r1, r2))
+                )
+
+                frames = []
+                for tick in range(total_actions + 1):
+                    act = tick - 1 if tick else None
+                    if tick == 0:
+                        qidx = None
+                    elif act < d0_dec.k:
+                        qidx = 0
+                    elif act < d0_dec.k + d1_dec.k:
+                        qidx = 1
+                    else:
+                        qidx = 2
+                    frames.append(
+                        dict(
+                            tick=tick,
+                            action_index=act,
+                            query_index=qidx,
+                            native_success=tick == total_actions,
+                            bilateral=[False, False],
+                            contacts=[],
+                            support_contact=True,
+                            lift_mm=0,
+                            drive=q0_state.tolist(),
+                            box_functional_point=[0] * 3,
+                            target_functional_point=[0] * 3,
+                        )
+                    )
+                (out / "physics.jsonl").write_text("".join(json.dumps(f) + "\n" for f in frames))
+                comp = read(out / "complete.json")
+                comp.update(actions=total_actions, queries=3, physics_ticks=total_actions)
+                save(out / "complete.json", comp)
+                (row,) = read(folder / "native-summary.json")
+                row.update(actions=total_actions, queries=3)
+                save(folder / "native-summary.json", [row])
+
+                receipt = validate(folder, plan, job)
+                self.assertTrue(receipt["success"])
+                if expected_reason == "event":
+                    self.assertEqual(receipt["intervention"], [1, 1])
+                    self.assertEqual(d2_dec.reason, "used")
+                else:
+                    self.assertIsNone(receipt["intervention"])

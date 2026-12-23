@@ -27,6 +27,7 @@ from .common import (
     sha,
 )
 from .plan import build
+from .policies import DEFAULT_DETECTOR, DETECTORS
 from .summarize_pairs import metadata, validate
 
 HOST = "127.0.0.1"
@@ -35,7 +36,14 @@ NATIVE = ROOT / "experiments/final_clean150_ema"
 PILOT = [0, 3, 5]
 
 
+def pilot_detector(cfg):
+    detector = cfg.get("detector", DEFAULT_DETECTOR)
+    require(detector in DETECTORS, "unknown detector")
+    return detector
+
+
 def guard(cfg):
+    pilot_detector(cfg)
     seeds = cfg["seeds"]
     require(cfg["enabled"] is True and cfg["stage"] in ("PROBE", "PILOT"), "disabled")
     require(
@@ -172,7 +180,7 @@ class Pilot:
         self.closed = False
         self.store = Path(cfg["store"]) / cfg["run_id"]
         self.root = Path("/content/arx/runs") / cfg["run_id"] / str(time.time_ns())
-        self.plan = build("L")
+        self.plan = build("L", detector=pilot_detector(cfg))
         self.env = {
             k: v
             for k, v in os.environ.items()
@@ -403,6 +411,8 @@ class Pilot:
                         "experiments.transfer_events.run_episode",
                         "--method",
                         "F15",
+                        "--detector",
+                        self.plan["protocol"]["detector"],
                         ROOT,
                         out,
                         seed,

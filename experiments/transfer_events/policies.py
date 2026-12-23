@@ -9,6 +9,8 @@ from .common import TIMINGS, require
 from .observations import valid
 
 ARMS = (slice(0, 6), slice(7, 13))
+ARM_INDICES = (0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12)
+GRIPPER_INDICES = (6, 13)
 METHODS = ("F15", "F8", *TIMINGS, "M", "PACE15")
 DETECTORS = ("strict", "stable", "slow3")
 # Wider tolerance is a sensitivity control, excluded from run and plan CLIs.
@@ -17,6 +19,11 @@ DEFAULT_DETECTOR = "stable"
 # A pair of samples with bounded ±0.0002 noise can differ by 0.0004.
 # Applied to command differences. The 0.05 net travel requirement stays in force.
 BANDS = {"stable": 0.0005, "slow3": 0.0005, "wide": 0.0025}
+# Cross-block state continuity tolerances for non-strict detectors.
+# Arms pass through mplib TOPP and PhysX float32 drive_target; grippers use
+# linspace/clip without TOPP and sit near the 0.05 / 0.0005 decision thresholds.
+CROSS_BLOCK_ARM_ATOL = 2e-3
+CROSS_BLOCK_GRIPPER_ATOL = 1e-4
 
 
 @dataclass(frozen=True)
@@ -28,7 +35,7 @@ class Config:
 
     def __post_init__(self):
         require(self.method in METHODS, "unknown method")
-        require(self.detector in BENCHMARK_DETECTORS, "unknown detector")
+        require(self.detector in DETECTORS, "unknown detector")
         if self.schedule is not None:
             q, k = self.schedule
             require(
@@ -71,8 +78,23 @@ def _release(left, c, limit, band):
 
 
 def detect(state, actions, history, limit, detector=DEFAULT_DETECTOR):
-    left, right = np.vstack([state, actions])[:, [6, 13]].astype(float).T
     band = 0.0 if detector == "strict" else BANDS[detector]
+    return _detect(state, actions, history, limit, band=band, third=detector == "slow3")
+
+
+def _state_matches(previous, current, *, tolerant):
+    """Exact match for strict baseline; split arm/gripper bounds otherwise."""
+    if not tolerant:
+        return bool(np.array_equal(previous, current))
+    diff = np.abs(np.asarray(previous, dtype=float) - np.asarray(current, dtype=float))
+    return bool(
+        np.all(diff[list(ARM_INDICES)] <= CROSS_BLOCK_ARM_ATOL)
+        and np.all(diff[list(GRIPPER_INDICES)] <= CROSS_BLOCK_GRIPPER_ATOL)
+    )
+
+
+def _detect(state, actions, history, limit, *, band, third):
+    left, right = np.vstack([state, actions])[:, [6, 13]].astype(float).T
     events = dict(c=None, r=None)
     info = dict(cross_block=False, positions={})
 
@@ -83,7 +105,7 @@ def detect(state, actions, history, limit, detector=DEFAULT_DETECTOR):
     if right[0] <= 0.05:
         if len(history.tail) != 2:
             return done("missing_history")
-        if not np.array_equal(history.tail[-1], state):
+        if not _state_matches(history.tail[-1], state, tolerant=bool(band)):
             return done("state_mismatch")
         if history.tail[0][13] <= 0.05:
             return done("already_observed")
@@ -126,7 +148,7 @@ def detect(state, actions, history, limit, detector=DEFAULT_DETECTOR):
     if left[r + 1] - left[r - 1] <= 0.05:
         # Experimental ablation only. Keep the original onset and look no
         # further than K0+1, even if the candidate has more future rows.
-        if detector != "slow3" or r + 2 > limit + 1:
+        if not third or r + 2 > limit + 1:
             return done("weak_rise")
         if right[r + 2] > 0.05:
             return done("right_reopened")

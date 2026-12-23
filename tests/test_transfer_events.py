@@ -12,9 +12,16 @@ from experiments.transfer_events.observations import (
     Observation,
     commit_execution,
 )
-from experiments.transfer_events.policies import ARMS, Config, select_prefix
+from experiments.transfer_events.policies import (
+    ARM_INDICES,
+    ARMS,
+    DEFAULT_DETECTOR,
+    GRIPPER_INDICES,
+    Config,
+    select_prefix,
+)
 from experiments.transfer_events.replay_prefix import replay
-from experiments.transfer_events.run_episode import virtual_episode
+from experiments.transfer_events.run_episode import parse_cli, virtual_episode
 from scripts.compare_transfer_detectors import case, counts, evaluate, original
 
 
@@ -311,6 +318,72 @@ class TestPolicy(unittest.TestCase):
                 self.assertGreater(summary[detector]["tp"], summary["strict"]["tp"])
             self.assertGreater(summary["slow3"]["tp"], summary["stable"]["tp"])
             self.assertGreater(summary["wide"]["fp"], 0)
+
+    def test_cross_block_state_tolerance(self):
+        base = case(1, 9)
+        base[:, 6] = np.minimum(1, base[:, 6] + 0.01)
+        base[:, 13] = 0.01
+        prev = base[0].copy()
+        prev[13] = 0.4
+        h = commit_execution(History(), base[:1], Observation(tuple(prev), 1, False, False), 1)
+        self.assertEqual(h.query_index, 1)
+
+        # 1e-5 drift across all 14 dims: non-strict passes, strict stays exact.
+        x_1e5 = base.copy()
+        x_1e5[0] += 1e-5
+        for detector in ("stable", "slow3"):
+            d = select_prefix(x_1e5[0], x_1e5[1:], h, 600, Config("Early", detector=detector))
+            self.assertEqual(d.reason, "event")
+            self.assertEqual(d.k, 1)
+            self.assertEqual(d.predicted_events, dict(c=1, r=9))
+            self.assertTrue(d.diagnostics["cross_block"])
+        self.assertEqual(
+            select_prefix(x_1e5[0], x_1e5[1:], h, 600, Config("Early", detector="strict")).reason,
+            "state_mismatch",
+        )
+
+        # 1e-3 arm-only TOPP residual: non-strict passes, strict rejects.
+        x_arm_1e3 = base.copy()
+        x_arm_1e3[0, list(ARM_INDICES)] += 1e-3
+        for detector in ("stable", "slow3"):
+            d = select_prefix(x_arm_1e3[0], x_arm_1e3[1:], h, 600, Config("Early", detector=detector))
+            self.assertEqual((d.reason, d.k), ("event", 1))
+        self.assertEqual(
+            select_prefix(x_arm_1e3[0], x_arm_1e3[1:], h, 600, Config("Early", detector="strict")).reason,
+            "state_mismatch",
+        )
+
+        # 1e-2 arm drift and large arm jump: all detectors reject.
+        for delta in (1e-2, 0.1, 1.0):
+            x_bad = base.copy()
+            x_bad[0, 2] += delta
+            for detector in ("strict", "stable", "slow3"):
+                d = select_prefix(x_bad[0], x_bad[1:], h, 600, Config("Early", detector=detector))
+                self.assertEqual((d.reason, d.k), ("state_mismatch", 15))
+
+        # Gripper mismatch on col 6 or col 13: all detectors reject.
+        for col in GRIPPER_INDICES:
+            for delta in (5e-4, 1e-3, 1e-2, 0.03):
+                x_grip = base.copy()
+                x_grip[0, col] += delta
+                for detector in ("strict", "stable", "slow3"):
+                    d = select_prefix(x_grip[0], x_grip[1:], h, 600, Config("Early", detector=detector))
+                    self.assertEqual((d.reason, d.k), ("state_mismatch", 15))
+
+    def test_detector_defaults_and_cli_blocking(self):
+        self.assertEqual(DEFAULT_DETECTOR, "stable")
+        self.assertEqual(Config().detector, "stable")
+        with self.assertRaises(ValueError):
+            Config("Early", detector="wide")
+        with self.assertRaises(ValueError):
+            Config("Early", detector="unknown")
+        cfg, rest = parse_cli(["--method", "Early", "extra"])
+        self.assertEqual((cfg.method, cfg.detector, rest), ("Early", "stable", ["extra"]))
+        for det in ("strict", "stable", "slow3"):
+            cfg, _ = parse_cli(["--method", "Mid", "--detector", det])
+            self.assertEqual(cfg.detector, det)
+        with self.assertRaises(SystemExit):
+            parse_cli(["--method", "Early", "--detector", "wide"])
 
     def test_expert_noise_all_offsets(self):
         from scripts.compare_transfer_detectors import experts

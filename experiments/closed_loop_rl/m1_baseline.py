@@ -136,7 +136,8 @@ def _default_subprocess_runner(job, native_out, *, runtime_root, pace_dir, port,
         "--action-noise-std",
         str(job["action_noise_std"]),
     ]
-    log_path = native_out.parent / "client.log"
+    native_out.parent.mkdir(parents=True, exist_ok=True)
+    log_path = native_out.parent.parent / "client.log"
     with log_path.open("wb") as stream:
         subprocess.run(
             cmd,

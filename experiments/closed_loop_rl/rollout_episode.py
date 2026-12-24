@@ -2,7 +2,8 @@
 
 Supports deterministic per-rollout diffusion noise resampling via query_index offset
 (exploiting Session.infer's `fold_in(key(42), query_index)` without restarting serve_ema.py)
-plus optional arm-only Gaussian exploration noise (grippers are never perturbed).
+plus optional chunk-coherent arm-only Gaussian exploration offsets with wrist-roll scaling
+(grippers 6, 13 are never perturbed).
 """
 
 import argparse
@@ -17,9 +18,20 @@ from experiments.transfer_events.common import ROOT, require, save
 
 BASELINE_POLICY_SEED = 42
 ARM_INDICES = (0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12)
+WRIST_ROLL_INDICES = (5, 12)
 GRIPPER_INDICES = (6, 13)
+DEFAULT_NOISE_MODE = "chunk_coherent"
+VALID_NOISE_MODES = ("chunk_coherent",)
+DEFAULT_WRIST_ROLL_SCALE = 0.25
 MAX_SERVER_QUERY_INDEX = 2**32 - 1
 MAX_EPISODE_QUERIES = 1000
+
+
+def _atomic_save(path, obj):
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    save(tmp, obj)
+    tmp.replace(path)
 
 
 def compute_query_offset(policy_seed, rollout_index=0):
@@ -54,26 +66,64 @@ def transform_request(request, *, query_offset):
     return out
 
 
-def perturb_actions(actions, *, rng, action_noise_std):
-    """Apply optional Gaussian exploration noise to arm joints only; grippers stay exact."""
+def perturb_actions(
+    actions,
+    *,
+    rng,
+    action_noise_std,
+    noise_mode=DEFAULT_NOISE_MODE,
+    wrist_roll_scale=DEFAULT_WRIST_ROLL_SCALE,
+):
+    """Apply chunk-coherent Gaussian offset to arm joints only; grippers 6, 13 stay exact.
+
+    Samples a single (1, 12) arm-joint offset per H50 action chunk and broadcasts it across
+    all 50 rows so logged & executed trajectories remain temporally smooth without sawtooth
+    jitter. Wrist-roll channels (5, 12) are scaled by `wrist_roll_scale` (default 0.25).
+    """
     arr = np.asarray(actions, dtype=np.float64).copy()
     require(arr.shape == (50, 14) and bool(np.isfinite(arr).all()), "expected finite (50, 14) actions")
     require(math.isfinite(action_noise_std) and action_noise_std >= 0.0, "bad action_noise_std")
+    require(noise_mode in VALID_NOISE_MODES, f"unsupported noise_mode: {noise_mode}")
+    require(
+        math.isfinite(wrist_roll_scale) and 0.0 <= wrist_roll_scale <= 1.0,
+        "wrist_roll_scale must be in [0, 1]",
+    )
     if action_noise_std == 0.0:
         return arr
-    noise = rng.normal(0.0, action_noise_std, size=(arr.shape[0], len(ARM_INDICES)))
+    scales = np.array(
+        [wrist_roll_scale if idx in WRIST_ROLL_INDICES else 1.0 for idx in ARM_INDICES],
+        dtype=np.float64,
+    ).reshape(1, len(ARM_INDICES))
+    noise = rng.normal(0.0, action_noise_std, size=(1, len(ARM_INDICES))) * scales
     arr[:, list(ARM_INDICES)] += noise
     return arr
 
 
 class SamplingSocketProxy:
-    """Transparent proxy around a sync websocket applying query_offset & arm-only noise."""
+    """Transparent proxy around a sync websocket applying query_offset & chunk-coherent arm offset."""
 
-    def __init__(self, inner, *, codec, query_offset=0, action_noise_std=0.0, noise_seed=42):
+    def __init__(
+        self,
+        inner,
+        *,
+        codec,
+        query_offset=0,
+        action_noise_std=0.0,
+        noise_seed=42,
+        noise_mode=DEFAULT_NOISE_MODE,
+        wrist_roll_scale=DEFAULT_WRIST_ROLL_SCALE,
+    ):
+        require(noise_mode in VALID_NOISE_MODES, f"unsupported noise_mode: {noise_mode}")
+        require(
+            math.isfinite(wrist_roll_scale) and 0.0 <= wrist_roll_scale <= 1.0,
+            "wrist_roll_scale must be in [0, 1]",
+        )
         self._inner = inner
         self._codec = codec
         self._query_offset = int(query_offset)
         self._action_noise_std = float(action_noise_std)
+        self._noise_mode = str(noise_mode)
+        self._wrist_roll_scale = float(wrist_roll_scale)
         self._rng = np.random.default_rng(int(noise_seed))
         self._handshake_done = False
 
@@ -102,7 +152,11 @@ class SamplingSocketProxy:
         if isinstance(reply, dict) and "actions" in reply:
             reply = dict(reply)
             reply["actions"] = perturb_actions(
-                reply["actions"], rng=self._rng, action_noise_std=self._action_noise_std
+                reply["actions"],
+                rng=self._rng,
+                action_noise_std=self._action_noise_std,
+                noise_mode=self._noise_mode,
+                wrist_roll_scale=self._wrist_roll_scale,
             )
             return self._codec.packb(reply)
         return raw
@@ -121,6 +175,8 @@ def parse_args(argv=None):
     parser.add_argument("--policy-seed", type=int, default=BASELINE_POLICY_SEED)
     parser.add_argument("--rollout-index", type=int, default=0)
     parser.add_argument("--action-noise-std", type=float, default=0.0)
+    parser.add_argument("--noise-mode", choices=VALID_NOISE_MODES, default=DEFAULT_NOISE_MODE)
+    parser.add_argument("--wrist-roll-scale", type=float, default=DEFAULT_WRIST_ROLL_SCALE)
     return parser.parse_args(argv)
 
 
@@ -130,6 +186,10 @@ def main(argv=None):
     require(
         math.isfinite(args.action_noise_std) and 0.0 <= args.action_noise_std <= 0.05,
         "action_noise_std must be in [0, 0.05]",
+    )
+    require(
+        math.isfinite(args.wrist_roll_scale) and 0.0 <= args.wrist_roll_scale <= 1.0,
+        "wrist_roll_scale must be in [0, 1]",
     )
 
     native_dir = ROOT / "experiments/final_clean150_ema"
@@ -158,6 +218,8 @@ def main(argv=None):
             query_offset=offset,
             action_noise_std=args.action_noise_std,
             noise_seed=noise_seed,
+            noise_mode=args.noise_mode,
+            wrist_roll_scale=args.wrist_roll_scale,
         )
 
     ws_client.connect = wrapped_connect
@@ -181,7 +243,7 @@ def main(argv=None):
     finally:
         ws_client.connect = orig_connect
 
-    save(
+    _atomic_save(
         args.out / "rollout_config.json",
         dict(
             scene_seed=args.seed,
@@ -189,6 +251,8 @@ def main(argv=None):
             rollout_index=args.rollout_index,
             query_offset=offset,
             action_noise_std=args.action_noise_std,
+            noise_mode=args.noise_mode,
+            wrist_roll_scale=args.wrist_roll_scale,
             noise_seed=noise_seed,
             chunk_k=args.chunk_k,
             max_actions=args.max_actions,

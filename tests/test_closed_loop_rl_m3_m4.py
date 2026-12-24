@@ -1,0 +1,589 @@
+"""CPU-only unit tests for M3 (datasets, LoRA FP32 merge-export, RFT/Flow-DPO) and M4 paired eval."""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import subprocess
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+from PIL import Image
+
+from experiments.closed_loop_rl.datasets import (
+    ARM_INDICES,
+    CAMERAS,
+    GRIPPER_INDICES,
+    Clean150TrainReader,
+    build_dpo_window_pairs,
+    build_rft_positive_pool,
+    compute_critical_query_window,
+    load_norm_stats,
+    load_query_npz,
+    normalize_sample,
+    perturb_state_samples,
+)
+from experiments.closed_loop_rl.hard_seeds import DEFAULT_OUTPUT as DEFAULT_SUBSET
+from experiments.closed_loop_rl.lora_adapter import (
+    ACTION_EXPERT_LORA_SPECS,
+    ACTION_IO_TIME_MLP_PATHS,
+    apply_lora_to_flat_weights,
+    count_adapter_params,
+    export_merged_ema_safetensors,
+    init_lora_adapter,
+    load_incremental_checkpoint,
+    merge_lora_fp32,
+    save_incremental_checkpoint,
+)
+from experiments.closed_loop_rl.m4_eval import (
+    build_m4_schedule,
+    compare_m4_runs,
+    mcnemar_exact_test,
+    run_m4,
+)
+from experiments.closed_loop_rl.train_m3 import (
+    flow_dpo_loss,
+    verify_no_val_or_holdout_leakage,
+    warmup_cosine_lr,
+)
+from experiments.transfer_events.common import FINAL, read
+from tests.test_closed_loop_rl import _synth_episode
+
+
+def _fake_save_safetensors(tensors: dict[str, np.ndarray], path: str):
+    with open(path, "wb") as f:
+        np.savez(f, **tensors)
+
+
+def _fake_load_safetensors(path: str) -> dict[str, np.ndarray]:
+    with np.load(path) as data:
+        return {k: data[k] for k in data.files}
+
+
+def _make_jpeg_bytes(rgb: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(buf, format="JPEG", quality=95)
+    return buf.getvalue()
+
+
+def test_lora_b0_fp32_merge_export_exact_zero_error_and_param_counts(tmp_path: Path):
+    # 1. Verify real EMA2000 action_expert LoRA (rank=8) + action_io_time_mlp parameter count
+    tp = read(FINAL / "trainable-parameters.json")
+    shape_by_path = {leaf["path"]: tuple(leaf["shape"]) for leaf in tp["leaves"]}
+    for path, spec in ACTION_EXPERT_LORA_SPECS.items():
+        assert shape_by_path[path] == spec["shape"]
+    for path in ACTION_IO_TIME_MLP_PATHS:
+        assert path in shape_by_path
+
+    # Compute exact full-scale param count at rank=8 without allocating 3GB weights
+    full_lora_params = 0
+    for path, spec in ACTION_EXPERT_LORA_SPECS.items():
+        sh = spec["shape"]
+        prefix_prod = math.prod(sh[:-2])
+        full_lora_params += prefix_prod * (sh[-2] * 8 + 8 * sh[-1])
+    full_io_params = sum(math.prod(shape_by_path[p]) for p in ACTION_IO_TIME_MLP_PATHS)
+    assert full_lora_params == 5_529_600
+    assert full_io_params == 2_165_792
+    assert full_lora_params + full_io_params == 7_695_392
+
+    # 2. Compact 52-leaf mock EMA2000 safetensors directory for fast exact FP32 merge test
+    rng = np.random.default_rng(7)
+    mini_specs = {
+        "PaliGemma/llm/layers/attn/q_einsum_1/w": dict(shape=(2, 2, 16, 8), einsum="lhir,lhrd->lhid"),
+        "PaliGemma/llm/layers/attn/kv_einsum_1/w": dict(shape=(2, 2, 1, 16, 8), einsum="lkhor,lkhrd->lkhod"),
+        "PaliGemma/llm/layers/attn/attn_vec_einsum_1/w": dict(shape=(2, 2, 8, 16), einsum="lhdr,lhro->lhdo"),
+        "PaliGemma/llm/layers/mlp_1/gating_einsum": dict(shape=(2, 2, 16, 32), einsum="lkir,lkro->lkio"),
+        "PaliGemma/llm/layers/mlp_1/linear": dict(shape=(2, 32, 16), einsum="lir,lro->lio"),
+    }
+    mini_io = ("action_in_proj/kernel", "action_out_proj/kernel", "time_mlp_in/kernel")
+    ema_dir = tmp_path / "ema2000"
+    ema_dir.mkdir()
+    orig_flat = {}
+    weight_map = {}
+    for idx, (path, spec) in enumerate(mini_specs.items(), start=1):
+        arr = rng.normal(0.0, 0.2, size=spec["shape"]).astype(np.float32)
+        orig_flat[path] = arr
+        shard = f"ema-{idx:05d}-of-00010.safetensors"
+        weight_map[path] = shard
+        _fake_save_safetensors({path: arr}, str(ema_dir / shard))
+    for idx, path in enumerate(mini_io, start=6):
+        arr = rng.normal(0.0, 0.2, size=(8, 8)).astype(np.float32)
+        orig_flat[path] = arr
+        shard = f"ema-{idx:05d}-of-00010.safetensors"
+        weight_map[path] = shard
+        _fake_save_safetensors({path: arr}, str(ema_dir / shard))
+    for idx, frozen_path in enumerate(("PaliGemma/img/head/kernel", "PaliGemma/llm/layers/attn/q_einsum/lora_a"), start=9):
+        arr = rng.normal(0.0, 0.2, size=(6, 6)).astype(np.float32)
+        orig_flat[frozen_path] = arr
+        shard = f"ema-{idx:05d}-of-00010.safetensors"
+        weight_map[frozen_path] = shard
+        _fake_save_safetensors({frozen_path: arr}, str(ema_dir / shard))
+
+    (ema_dir / "ema.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    (ema_dir / "norm_stats.json").write_text((FINAL / "norm_stats.json").read_text())
+
+    adapter = init_lora_adapter(
+        orig_flat, rank=4, alpha=8.0, seed=42, lora_specs=mini_specs, action_io_paths=mini_io
+    )
+    assert count_adapter_params(adapter)["total_trainable_params"] > 0
+
+    # B=0 merge-on-export MUST match original EMA2000 with exact 0.0 error
+    out_b0 = tmp_path / "export_b0"
+    manifest_b0 = export_merged_ema_safetensors(
+        ema_dir,
+        adapter,
+        out_b0,
+        load_file_fn=_fake_load_safetensors,
+        save_file_fn=_fake_save_safetensors,
+    )
+    assert manifest_b0["max_abs_delta_overall"] == 0.0
+    assert manifest_b0["modified_leaves"] == 0
+    for name, shard in weight_map.items():
+        loaded = _fake_load_safetensors(str(out_b0 / shard))[name]
+        assert loaded.dtype == np.float32
+        assert np.array_equal(loaded, orig_flat[name])
+
+    # Non-zero B + updated action_io must modify ONLY target + action_io leaves; frozen leaves stay exact
+    for path in mini_specs:
+        adapter["lora"][path]["b"] = rng.normal(0.0, 0.05, size=adapter["lora"][path]["b"].shape).astype(np.float32)
+    adapter["action_io"]["action_out_proj/kernel"] += np.float32(0.1)
+
+    ckpt_dir = save_incremental_checkpoint(tmp_path / "ckpt_step150", adapter, metadata={"step": 150})
+    reloaded, meta = load_incremental_checkpoint(ckpt_dir)
+    assert meta["metadata"]["step"] == 150
+    for path in mini_specs:
+        assert np.array_equal(reloaded["lora"][path]["a"], adapter["lora"][path]["a"])
+        assert np.array_equal(reloaded["lora"][path]["b"], adapter["lora"][path]["b"])
+
+    out_nz = tmp_path / "export_nz"
+    manifest_nz = export_merged_ema_safetensors(
+        ema_dir,
+        reloaded,
+        out_nz,
+        load_file_fn=_fake_load_safetensors,
+        save_file_fn=_fake_save_safetensors,
+    )
+    assert manifest_nz["modified_leaves"] == len(mini_specs) + 1
+    assert manifest_nz["max_abs_delta_overall"] > 0.0
+    # Frozen vision & llm_lora leaves MUST be bit-exact 0.0 diff
+    for frozen_path in ("PaliGemma/img/head/kernel", "PaliGemma/llm/layers/attn/q_einsum/lora_a"):
+        assert frozen_path not in manifest_nz["max_delta_by_leaf"]
+        loaded = _fake_load_safetensors(str(out_nz / weight_map[frozen_path]))[frozen_path]
+        assert np.array_equal(loaded, orig_flat[frozen_path])
+
+
+def test_zero_copy_pi_ref_immutability_and_toy_rft_dpo_gradient_direction():
+    """Verify: (1) frozen pi_ref is invariant under LoRA + action_io updates;
+    (2) RFT & Flow-DPO produce non-zero trainable grads, zero frozen grads, and correct DPO direction."""
+    rng = np.random.default_rng(123)
+    toy_specs = {"PaliGemma/llm/layers/mlp_1/linear": dict(shape=(1, 8, 6), einsum="lir,lro->lio")}
+    toy_io = ("action_out_proj/kernel",)
+
+    frozen_ema = {
+        "PaliGemma/img/head/kernel": rng.normal(0.0, 0.3, size=(4, 8)).astype(np.float32),
+        "PaliGemma/llm/layers/mlp_1/linear": rng.normal(0.0, 0.3, size=(1, 8, 6)).astype(np.float32),
+        "action_out_proj/kernel": rng.normal(0.0, 0.3, size=(6, 4)).astype(np.float32),
+    }
+    frozen_snapshot = {k: v.copy() for k, v in frozen_ema.items()}
+    adapter = init_lora_adapter(
+        frozen_ema, rank=2, alpha=4.0, seed=7, lora_specs=toy_specs, action_io_paths=toy_io
+    )
+
+    def forward_mse(weights: dict, x: np.ndarray, target: np.ndarray) -> np.ndarray:
+        h1 = np.tanh(x @ weights["PaliGemma/img/head/kernel"])
+        h2 = h1 @ weights["PaliGemma/llm/layers/mlp_1/linear"][0]
+        pred = h2 @ weights["action_out_proj/kernel"]
+        return np.mean((pred - target) ** 2, axis=-1)
+
+    x_batch = rng.normal(0.0, 1.0, size=(6, 4)).astype(np.float32)
+    y_chosen = rng.normal(0.5, 0.2, size=(6, 4)).astype(np.float32)
+    y_rejected = rng.normal(-0.5, 0.2, size=(6, 4)).astype(np.float32)
+
+    # At step 0 (B=0, initial action_io): policy == ref identically -> implicit_margin == 0, loss_dpo == ln(2)
+    ref_w_0 = forward_mse(frozen_ema, x_batch, y_chosen)
+    ref_l_0 = forward_mse(frozen_ema, x_batch, y_rejected)
+    w_pi_0 = apply_lora_to_flat_weights(frozen_ema, adapter, config=adapter["config"], xp=np)
+    pi_w_0 = forward_mse(w_pi_0, x_batch, y_chosen)
+    pi_l_0 = forward_mse(w_pi_0, x_batch, y_rejected)
+    np.testing.assert_array_equal(pi_w_0, ref_w_0)
+    np.testing.assert_array_equal(pi_l_0, ref_l_0)
+
+    dpo_0, aux_0 = flow_dpo_loss(pi_w_0, pi_l_0, ref_w_0, ref_l_0, beta=150.0, xp=np)
+    assert np.all(aux_0["implicit_margin"] == 0.0)
+    assert float(dpo_0) == pytest.approx(math.log(2.0), abs=1e-6)
+
+    # Compute exact finite-difference gradients of RFT loss and Flow-DPO loss w.r.t. trainable adapter
+    def eval_rft(adp):
+        w = apply_lora_to_flat_weights(frozen_ema, adp, config=adp["config"], xp=np)
+        return float(np.mean(forward_mse(w, x_batch, y_chosen)))
+
+    def eval_dpo(adp):
+        w = apply_lora_to_flat_weights(frozen_ema, adp, config=adp["config"], xp=np)
+        pw = forward_mse(w, x_batch, y_chosen)
+        pl = forward_mse(w, x_batch, y_rejected)
+        loss, _ = flow_dpo_loss(pw, pl, ref_w_0, ref_l_0, beta=10.0, xp=np)
+        return float(loss)
+
+    def fd_grad(loss_fn, adp, eps=1e-4):
+        grads = dict(lora={}, action_io={})
+        for path, ab in adp["lora"].items():
+            grads["lora"][path] = {}
+            for kind in ("a", "b"):
+                g = np.zeros_like(ab[kind])
+                it = np.nditer(ab[kind], flags=["multi_index"])
+                while not it.finished:
+                    idx = it.multi_index
+                    orig = ab[kind][idx]
+                    ab[kind][idx] = orig + eps
+                    lp = loss_fn(adp)
+                    ab[kind][idx] = orig - eps
+                    lm = loss_fn(adp)
+                    ab[kind][idx] = orig
+                    g[idx] = (lp - lm) / (2.0 * eps)
+                    it.iternext()
+                grads["lora"][path][kind] = g
+        for path, arr in adp["action_io"].items():
+            g = np.zeros_like(arr)
+            it = np.nditer(arr, flags=["multi_index"])
+            while not it.finished:
+                idx = it.multi_index
+                orig = arr[idx]
+                arr[idx] = orig + eps
+                lp = loss_fn(adp)
+                arr[idx] = orig - eps
+                lm = loss_fn(adp)
+                arr[idx] = orig
+                g[idx] = (lp - lm) / (2.0 * eps)
+                it.iternext()
+            grads["action_io"][path] = g
+        return grads
+
+    # RFT single-step check
+    rft_before = eval_rft(adapter)
+    g_rft = fd_grad(eval_rft, adapter)
+    assert float(np.linalg.norm(g_rft["lora"]["PaliGemma/llm/layers/mlp_1/linear"]["b"])) > 0.0
+    assert float(np.linalg.norm(g_rft["action_io"]["action_out_proj/kernel"])) > 0.0
+
+    # DPO update steps: verify gradient pushes chosen MSE DOWN and rejected MSE UP!
+    adp_dpo = init_lora_adapter(
+        frozen_ema, rank=2, alpha=4.0, seed=7, lora_specs=toy_specs, action_io_paths=toy_io
+    )
+    lr = 0.05
+    dpo_losses = []
+    for _ in range(4):
+        g = fd_grad(eval_dpo, adp_dpo)
+        for path in toy_specs:
+            adp_dpo["lora"][path]["a"] -= lr * g["lora"][path]["a"]
+            adp_dpo["lora"][path]["b"] -= lr * g["lora"][path]["b"]
+        for path in toy_io:
+            adp_dpo["action_io"][path] -= lr * g["action_io"][path]
+        dpo_losses.append(eval_dpo(adp_dpo))
+
+    # 1. DPO loss strictly decreased; chosen MSE decreased & rejected MSE increased; implicit_margin > 0
+    assert dpo_losses[-1] < dpo_0
+    w_after = apply_lora_to_flat_weights(frozen_ema, adp_dpo, config=adp_dpo["config"], xp=np)
+    pw_after = forward_mse(w_after, x_batch, y_chosen)
+    pl_after = forward_mse(w_after, x_batch, y_rejected)
+    assert float(np.mean(pw_after)) < float(np.mean(ref_w_0))
+    assert float(np.mean(pl_after)) > float(np.mean(ref_l_0))
+    _, aux_after = flow_dpo_loss(pw_after, pl_after, ref_w_0, ref_l_0, beta=10.0, xp=np)
+    assert float(np.mean(aux_after["implicit_margin"])) > 0.0
+    assert float(aux_after["dpo_acc"]) >= 0.8
+
+    # 2. Frozen pi_ref output is BIT-FOR-BIT INVARIANT even after updating both LoRA and action_io!
+    ref_w_after = forward_mse(frozen_ema, x_batch, y_chosen)
+    ref_l_after = forward_mse(frozen_ema, x_batch, y_rejected)
+    np.testing.assert_array_equal(ref_w_after, ref_w_0)
+    np.testing.assert_array_equal(ref_l_after, ref_l_0)
+    for k in frozen_ema:
+        np.testing.assert_array_equal(frozen_ema[k], frozen_snapshot[k])
+
+    # 3. Verify LR schedule warmup + cosine decay
+    assert warmup_cosine_lr(1, peak_lr=1e-5, warmup_steps=20, total_steps=250) == pytest.approx(5e-7)
+    assert warmup_cosine_lr(20, peak_lr=1e-5, warmup_steps=20, total_steps=250) == pytest.approx(1e-5)
+    assert warmup_cosine_lr(250, peak_lr=1e-5, end_lr=1e-6, warmup_steps=20, total_steps=250) == pytest.approx(1e-6)
+
+
+def test_clean150_train_only_h5_vs_npz_schema_normalization_and_leakage(tmp_path: Path):
+    norm_stats = load_norm_stats()
+    subset = read(DEFAULT_SUBSET)
+    val_seed = subset["splits"]["RL_VAL"][0]
+
+    # Build a realistic train-only clean150 H5 (NO val/test groups, JPEG-encoded RGB)
+    h5_path = tmp_path / "arx-handover-block-clean150-train.h5"
+    rng = np.random.default_rng(11)
+    drive_seq = rng.uniform(-0.2, 0.2, size=(60, 14)).astype(np.float32)
+    drive_seq[:, 6] = 0.0
+    drive_seq[:, 13] = 1.0
+    rgb_img = rng.integers(0, 255, size=(240, 320, 3), dtype=np.uint8)
+    jpeg = np.frombuffer(_make_jpeg_bytes(rgb_img), dtype=np.uint8)
+
+    with h5py.File(h5_path, "w") as f:
+        f.attrs["norm_stats"] = json.dumps(norm_stats)
+        f.attrs["prompt"] = "handover the block"
+        tr = f.create_group("train")
+        g50 = tr.create_group("50")
+        g50.attrs["seed"] = 1000
+        g50.create_dataset("drive_target", data=drive_seq)
+        vlen_u8 = h5py.vlen_dtype(np.dtype("uint8"))
+        for cam in CAMERAS:
+            ds_c = g50.create_dataset(cam, shape=(60,), dtype=vlen_u8)
+            for t in range(60):
+                ds_c[t] = jpeg
+
+    with Clean150TrainReader(h5_path) as reader:
+        assert reader.num_episodes == 1
+        assert reader.num_windows == 59
+        s_h5 = reader.read(50, 5, terminal=True)
+        s_tail = reader.read(50, 55, terminal=True)  # terminal edge padding
+        assert s_tail["valid_rows"] == 4
+        assert s_tail["actions"].shape == (50, 14)
+        assert np.array_equal(s_tail["actions"][4:], np.repeat(drive_seq[-1:], 46, axis=0))
+
+    # Write matching query-000.npz with float64 state/actions (like r3 perturbed output)
+    npz_path = tmp_path / "query-000.npz"
+    np.savez_compressed(
+        npz_path,
+        state=s_h5["state"].astype(np.float64),
+        actions=s_h5["actions"].astype(np.float64),
+        head_camera=s_h5["images"]["head_camera"],
+        left_camera=s_h5["images"]["left_camera"],
+        right_camera=s_h5["images"]["right_camera"],
+    )
+    s_npz = load_query_npz(npz_path)
+
+    # Cross-format schema, dtype & normalization equivalence
+    assert s_h5["state"].dtype == np.float32 and s_npz["state"].dtype == np.float32
+    assert s_h5["actions"].dtype == np.float32 and s_npz["actions"].dtype == np.float32
+    for cam in CAMERAS:
+        assert s_h5["images"][cam].shape == (240, 320, 3) and s_h5["images"][cam].dtype == np.uint8
+        assert s_npz["images"][cam].shape == (240, 320, 3) and s_npz["images"][cam].dtype == np.uint8
+
+    n_h5 = normalize_sample(s_h5, norm_stats)
+    n_npz = normalize_sample(s_npz, norm_stats)
+    np.testing.assert_allclose(n_h5["state"], n_npz["state"], atol=1e-6)
+    np.testing.assert_allclose(n_h5["actions"], n_npz["actions"], atol=1e-6)
+    assert n_h5["actions"].shape == (50, 32)
+    assert np.all(n_h5["actions"][:, 14:] == 0.0)
+
+    # State augmentation perturbs arms only; grippers & target actions stay exact
+    aug = perturb_state_samples([s_npz], index=1, sigma_rad=0.003)[0]
+    assert np.array_equal(aug["actions"], s_npz["actions"])
+    assert np.array_equal(aug["state"][GRIPPER_INDICES], s_npz["state"][GRIPPER_INDICES])
+    assert not np.array_equal(aug["state"][ARM_INDICES], s_npz["state"][ARM_INDICES])
+
+    # Anti-leakage: H5 containing an RL_VAL seed MUST be rejected
+    bad_h5 = tmp_path / "bad_leak.h5"
+    with h5py.File(bad_h5, "w") as f:
+        f.attrs["norm_stats"] = json.dumps(norm_stats)
+        g = f.create_group("train").create_group("50")
+        g.attrs["seed"] = val_seed
+        g.create_dataset("drive_target", data=drive_seq)
+    with pytest.raises(ValueError, match="leakage guard"):
+        Clean150TrainReader(bad_h5)
+
+    with pytest.raises(ValueError, match="RL_VAL"):
+        verify_no_val_or_holdout_leakage([val_seed])
+    with pytest.raises(ValueError, match="H seeds"):
+        verify_no_val_or_holdout_leakage([2026122200])
+
+
+def test_dynamic_event_window_truncation_all_modes_and_excludes_failure_over_failure(tmp_path: Path):
+    # 1. Exact formula verification across all 4 failure modes
+    qs, qe, _ = compute_critical_query_window(
+        dict(outcome_class="pre_approach_collision", pre_approach_collision_action=146),
+        num_rejected_queries=40,
+    )
+    assert (qs, qe) == (6, 9)  # 146//15 = 9 -> [6, 9]
+
+    qs, qe, _ = compute_critical_query_window(
+        dict(outcome_class="far_x_undershoot", milestones=dict(transfer_confirmed_action=205)),
+        num_rejected_queries=40,
+        events=dict(transfer_confirmed_action=205, release_action=283),
+    )
+    assert (qs, qe) == (13, 18)  # 205//15=13, 283//15=18
+
+    qs, qe, _ = compute_critical_query_window(
+        dict(outcome_class="transfer_failure", milestones=dict(right_close_start_action=166)),
+        num_rejected_queries=40,
+    )
+    assert (qs, qe) == (8, 12)  # 166//15=11 -> [8, 12]
+
+    qs, qe, _ = compute_critical_query_window(
+        dict(outcome_class="grasp_failure"),
+        num_rejected_queries=40,
+        events=dict(first_left_close_action=56),
+    )
+    assert (qs, qe) == (0, 4)  # 56//15=3 -> [0, min(7, 4)]
+
+    # 2. End-to-end build_rft_positive_pool + build_dpo_window_pairs on synthetic M1/M2 dirs
+    subset = read(DEFAULT_SUBSET)
+    s_train = subset["splits"]["RL_TRAIN"][0]
+    m1_root = tmp_path / "m1"
+    m2_root = tmp_path / "m2"
+
+    def make_ep(root: Path, rid: str, seed: int, n_q: int, *, mode: str):
+        native = root / "episodes" / rid / "native" / f"seed-{seed}"
+        preds = native / "predictions"
+        preds.mkdir(parents=True)
+        rgb = np.zeros((240, 320, 3), dtype=np.uint8)
+        for q in range(n_q):
+            np.savez(
+                preds / f"query-{q:03d}.npz",
+                state=np.zeros(14, dtype=np.float32),
+                actions=np.zeros((50, 14), dtype=np.float32),
+                head_camera=rgb,
+                left_camera=rgb,
+                right_camera=rgb,
+            )
+        frames, complete, setup = _synth_episode(mode, seed=seed)
+        (native / "complete.json").write_text(json.dumps(complete))
+        (native / "setup.json").write_text(json.dumps(setup))
+        (native / "physics.jsonl").write_text("\n".join(json.dumps(fr) for fr in frames) + "\n")
+
+    make_ep(m1_root, f"m1-seed-{s_train}", s_train, 40, mode="pre_approach_collision")
+    make_ep(m2_root, f"m2-seed-{s_train}-r01-ps101", s_train, 18, mode="clean_success")
+    make_ep(m2_root, f"m2-seed-{s_train}-r02-ps202", s_train, 40, mode="borderline_success")  # slow 598 outlier
+    make_ep(m2_root, f"m2-seed-{s_train}-r04-ps404", s_train, 40, mode="transfer_failure")
+
+    m1_recs = [
+        dict(
+            seed=s_train,
+            rollout_id=f"m1-seed-{s_train}",
+            native_success=False,
+            outcome_class="pre_approach_collision",
+            pre_approach_collision_action=146,
+            transferred_to_right=False,
+            actions=600,
+            total_reward=0.5,
+            milestones=dict(left_grasp_action=80, right_close_start_action=188),
+        )
+    ]
+    m2_recs = m1_recs + [
+        dict(
+            seed=s_train,
+            rollout_id=f"m2-seed-{s_train}-r01-ps101",
+            native_success=True,
+            outcome_class="clean_success",
+            actions=270,
+            total_reward=9.8,
+            milestones={},
+        ),
+        dict(
+            seed=s_train,
+            rollout_id=f"m2-seed-{s_train}-r02-ps202",
+            native_success=True,
+            outcome_class="borderline_success",
+            actions=598,
+            total_reward=8.9,
+            milestones={},
+        ),
+        dict(
+            seed=s_train,
+            rollout_id=f"m2-seed-{s_train}-r04-ps404",
+            native_success=False,
+            outcome_class="transfer_failure",
+            transferred_to_right=False,
+            actions=600,
+            total_reward=1.9,
+            milestones=dict(left_grasp_action=85, right_close_start_action=170),
+        ),
+    ]
+    (m1_root / "m1_records.jsonl").write_text("\n".join(json.dumps(r) for r in m1_recs) + "\n")
+    (m2_root / "m2_records.jsonl").write_text("\n".join(json.dumps(r) for r in m2_recs) + "\n")
+
+    pairs = [
+        dict(
+            seed=s_train,
+            reward_margin=9.3,
+            pair_type="success_over_pre_approach_collision",
+            chosen=dict(rollout_id=f"m2-seed-{s_train}-r01-ps101", native_success=True, outcome_class="clean_success"),
+            rejected=dict(rollout_id=f"m1-seed-{s_train}", native_success=False, outcome_class="pre_approach_collision"),
+        ),
+        dict(
+            seed=s_train,
+            reward_margin=1.4,
+            pair_type="transfer_failure_over_pre_approach_collision",
+            chosen=dict(rollout_id=f"m2-seed-{s_train}-r04-ps404", native_success=False, outcome_class="transfer_failure"),
+            rejected=dict(rollout_id=f"m1-seed-{s_train}", native_success=False, outcome_class="pre_approach_collision"),
+        ),
+    ]
+    (m2_root / "preference_pairs.jsonl").write_text("\n".join(json.dumps(p) for p in pairs) + "\n")
+
+    rft_pool = build_rft_positive_pool(m2_root=m2_root, m1_root=m1_root, max_m2_actions=350)
+    assert rft_pool["m2_episodes"] == 1 and rft_pool["m2_queries"] == 18
+    assert any(e["rollout_id"].endswith("r02-ps202") for e in rft_pool["excluded_episodes"])
+
+    dpo_pool = build_dpo_window_pairs(m2_root=m2_root, m1_root=m1_root)
+    assert dpo_pool["episode_pairs_total"] == 1
+    assert dpo_pool["excluded_failure_over_failure"] == 1
+    assert dpo_pool["aligned_query_pairs_total"] == 4  # [6, 7, 8, 9]
+    assert [q["rejected_query_index"] for q in dpo_pool["query_pairs"]] == [6, 7, 8, 9]
+
+
+def test_m4_eval_schedule_resume_timeout_paired_comparison_and_mcnemar(tmp_path: Path):
+    sched_val = build_m4_schedule("RL_VAL", weights_tag="ema2000")
+    assert len(sched_val["jobs"]) == 20
+    sched_l = build_m4_schedule("L", weights_tag="ema2000")
+    assert len(sched_l["jobs"]) == 10
+    with pytest.raises(ValueError, match="only permits"):
+        build_m4_schedule("RL_TRAIN")
+    with pytest.raises(ValueError, match="only permits"):
+        build_m4_schedule("H")
+
+    # Run baseline & candidate on RL_VAL with 1 simulated timeout on baseline + resume recovery
+    val_seeds = [j["scene_seed"] for j in sched_val["jobs"]]
+    base_modes = {s: ("clean_success" if i < 10 else ("pre_approach_collision" if i < 15 else "far_x_undershoot")) for i, s in enumerate(val_seeds)}
+    cand_modes = dict(base_modes)
+    # Candidate rescues 6 failures (5 collision + 1 far_x) and regresses 0
+    for s in val_seeds[10:16]:
+        cand_modes[s] = "clean_success"
+
+    def write_ep(native_out: Path, mode: str, seed: int):
+        frames, complete, setup = _synth_episode(mode, seed=seed)
+        native_out.mkdir(parents=True, exist_ok=True)
+        (native_out / "complete.json").write_text(json.dumps(complete))
+        (native_out / "setup.json").write_text(json.dumps(setup))
+        (native_out / "physics.jsonl").write_text("\n".join(json.dumps(f) for f in frames) + "\n")
+
+    failed_once = {"done": False}
+
+    def base_runner(job, native_out):
+        if job["ordinal"] == 3 and not failed_once["done"]:
+            failed_once["done"] = True
+            raise subprocess.TimeoutExpired(cmd=["rollout_episode"], timeout=420)
+        write_ep(native_out, base_modes[job["scene_seed"]], job["scene_seed"])
+
+    base_dir = tmp_path / "m4_base"
+    part = run_m4(base_dir, split="RL_VAL", weights_tag="ema2000", runner=base_runner)
+    assert part["completed"] == 19 and part["failed_rollouts"] == 1
+    full_base = run_m4(base_dir, split="RL_VAL", weights_tag="ema2000", runner=base_runner, resume=True)
+    assert full_base["completed"] == 20 and full_base["complete"] is True
+    assert full_base["overall"]["success_count"] == 10
+
+    cand_dir = tmp_path / "m4_m3a"
+    full_cand = run_m4(
+        cand_dir,
+        split="RL_VAL",
+        weights_tag="m3a_rft_step250",
+        runner=lambda job, out: write_ep(out, cand_modes[job["scene_seed"]], job["scene_seed"]),
+    )
+    assert full_cand["overall"]["success_count"] == 16
+
+    cmp_res = compare_m4_runs(base_dir, cand_dir, output_dir=tmp_path / "cmp")
+    assert cmp_res["baseline_success_count"] == 10
+    assert cmp_res["candidate_success_count"] == 16
+    assert cmp_res["success_delta_pp"] == pytest.approx(30.0)
+    assert cmp_res["rescued_count"] == 6 and cmp_res["regressed_count"] == 0
+    assert cmp_res["dual_target"]["pre_approach_collision"]["delta"] == -5
+    assert cmp_res["dual_target"]["far_x_undershoot"]["delta"] == -1
+    assert cmp_res["gate_plus_15pp"] is True
+    assert cmp_res["mcnemar"]["p_two_sided"] == pytest.approx(2.0 * (0.5**6), abs=1e-6)
+    assert cmp_res["mcnemar"]["p_one_sided_improve"] == pytest.approx(0.5**6, abs=1e-6)
+    assert (tmp_path / "cmp/m4_comparison.md").is_file()
+
+    # Edge case: 0 discordant pairs
+    assert mcnemar_exact_test(0, 0)["p_two_sided"] == 1.0

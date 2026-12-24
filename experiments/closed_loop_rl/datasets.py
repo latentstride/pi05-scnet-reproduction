@@ -16,7 +16,7 @@ from experiments.closed_loop_rl.reward import SUCCESS_RIGHT_OPEN
 from experiments.transfer_events.common import FINAL, ROOT, digest, read, require, save
 from experiments.transfer_events.plan import SEEDS
 
-PROMPT = "handover the block"
+PROMPT = "Pick up the red block with the left arm, hand it to the right arm, and place it on the target."
 CAMERAS = ("head_camera", "left_camera", "right_camera")
 ARM_INDICES = np.array([0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12], dtype=np.int32)
 GRIPPER_INDICES = np.array([6, 13], dtype=np.int32)

@@ -587,3 +587,32 @@ def test_m4_eval_schedule_resume_timeout_paired_comparison_and_mcnemar(tmp_path:
 
     # Edge case: 0 discordant pairs
     assert mcnemar_exact_test(0, 0)["p_two_sided"] == 1.0
+
+
+def test_fixed_prompt_and_adapter_delta_norms():
+    from experiments.closed_loop_rl.datasets import PROMPT
+    from experiments.closed_loop_rl.lora_adapter import compute_adapter_delta_norms
+
+    assert PROMPT == "Pick up the red block with the left arm, hand it to the right arm, and place it on the target."
+    rng = np.random.default_rng(13)
+    mini_specs = {
+        "PaliGemma/llm/layers/attn/q_einsum_1/w": dict(shape=(2, 2, 16, 8), einsum="lhir,lhrd->lhid"),
+        "PaliGemma/llm/layers/mlp_1/linear": dict(shape=(2, 32, 16), einsum="lir,lro->lio"),
+    }
+    mini_io = ("action_in_proj/kernel", "action_out_proj/kernel")
+    ema = {p: rng.normal(0.0, 0.05, size=s["shape"]).astype(np.float32) for p, s in mini_specs.items()}
+    for p in mini_io:
+        ema[p] = rng.normal(0.0, 0.05, size=(8, 8)).astype(np.float32)
+    adp = init_lora_adapter(ema, rank=2, alpha=4.0, seed=13, lora_specs=mini_specs, action_io_paths=mini_io)
+    zero_norms = compute_adapter_delta_norms(ema, adp)
+    assert zero_norms["lora_delta_l2"] == 0.0
+    assert zero_norms["action_io_delta_l2"] == 0.0
+    assert zero_norms["total_delta_l2"] == 0.0
+
+    first_lora = next(iter(adp["lora"]))
+    adp["lora"][first_lora]["b"] = np.full_like(adp["lora"][first_lora]["b"], 0.01)
+    first_io = next(iter(adp["action_io"]))
+    adp["action_io"][first_io] = adp["action_io"][first_io] + 0.005
+    moved = compute_adapter_delta_norms(ema, adp)
+    assert moved["lora_delta_l2"] > 0.0 and moved["action_io_delta_l2"] > 0.0
+    assert moved["total_delta_l2"] > max(moved["lora_delta_l2"], moved["action_io_delta_l2"])

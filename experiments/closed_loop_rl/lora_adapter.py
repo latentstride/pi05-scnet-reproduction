@@ -204,6 +204,39 @@ def merge_lora_fp32(ema_fp32_weights: dict[str, np.ndarray], adapter: dict) -> d
     return merged
 
 
+def compute_adapter_delta_norms(ema_fp32_weights: dict[str, np.ndarray], adapter: dict) -> dict:
+    """Compute exact FP32 L2 and max-abs parameter drift ΔW relative to initial EMA2000."""
+    cfg = adapter["config"]
+    scale = float(cfg["alpha"]) / float(cfg["rank"])
+    lora_targets = cfg["lora_targets"]
+
+    lora_sq = 0.0
+    lora_max = 0.0
+    for path, factors in adapter["lora"].items():
+        a = np.asarray(factors["a"], dtype=np.float32)
+        b = np.asarray(factors["b"], dtype=np.float32)
+        eq = lora_targets[path]["einsum"]
+        delta = (np.float32(scale) * np.einsum(eq, a, b, optimize=True)).astype(np.float32)
+        lora_sq += float(np.sum(delta.astype(np.float64) ** 2))
+        lora_max = max(lora_max, float(np.max(np.abs(delta))))
+
+    io_sq = 0.0
+    io_max = 0.0
+    for path, arr in adapter["action_io"].items():
+        diff = np.asarray(arr, dtype=np.float32) - np.asarray(ema_fp32_weights[path], dtype=np.float32)
+        io_sq += float(np.sum(diff.astype(np.float64) ** 2))
+        io_max = max(io_max, float(np.max(np.abs(diff))))
+
+    return dict(
+        lora_delta_l2=round(float(np.sqrt(lora_sq)), 6),
+        lora_delta_max_abs=round(lora_max, 6),
+        action_io_delta_l2=round(float(np.sqrt(io_sq)), 6),
+        action_io_delta_max_abs=round(io_max, 6),
+        total_delta_l2=round(float(np.sqrt(lora_sq + io_sq)), 6),
+        total_delta_max_abs=round(max(lora_max, io_max), 6),
+    )
+
+
 def save_incremental_checkpoint(ckpt_dir: str | Path, adapter: dict, metadata: dict | None = None) -> Path:
     """Atomically save compact incremental adapter checkpoint (~31–33 MB fp32)."""
     ckpt_dir = Path(ckpt_dir)

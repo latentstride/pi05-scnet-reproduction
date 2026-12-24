@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from experiments.closed_loop_rl.datasets import (
+    PROMPT,
     Clean150TrainReader,
     build_dpo_window_pairs,
     build_rft_positive_pool,
@@ -25,6 +26,7 @@ from experiments.closed_loop_rl.lora_adapter import (
     DEFAULT_LORA_ALPHA,
     DEFAULT_LORA_RANK,
     apply_lora_to_flat_weights,
+    compute_adapter_delta_norms,
     count_adapter_params,
     export_merged_ema_safetensors,
     init_lora_adapter,
@@ -132,6 +134,34 @@ def _unflatten_slash_dict(flat_dict: dict[str, object]) -> dict:
     return tree
 
 
+def _build_state_leaf_mapping(jax, params_template, expected_keys):
+    """Map exact JAX PyTree leaf order of `params_template` (nnx.State) to slash-separated keys."""
+    from flax.traverse_util import flatten_dict
+
+    leaves, treedef = jax.tree_util.tree_flatten(params_template)
+    id_state = jax.tree_util.tree_unflatten(treedef, list(range(len(leaves))))
+    flat_ids = flatten_dict(id_state.to_pure_dict())
+    idx_to_key = {"/".join(str(p) for p in path_tuple): int(leaf_idx) for path_tuple, leaf_idx in flat_ids.items()}
+    rev = {idx: key for key, idx in idx_to_key.items()}
+    require(len(rev) == len(leaves), f"State leaf count mismatch: {len(rev)} vs {len(leaves)}")
+    leaf_keys = tuple(rev[i] for i in range(len(leaves)))
+    require(set(leaf_keys) == set(expected_keys), "EMA safetensors keys do not match params_template leaves")
+    return treedef, leaf_keys
+
+
+def _device_vram_gb(jax) -> dict:
+    try:
+        stats = jax.local_devices()[0].memory_stats()
+        if stats:
+            return dict(
+                vram_in_use_gb=round(float(stats.get("bytes_in_use", 0)) / 1e9, 3),
+                peak_vram_gb=round(float(stats.get("peak_bytes_in_use", 0)) / 1e9, 3),
+            )
+    except Exception:
+        pass
+    return dict(vram_in_use_gb=None, peak_vram_gb=None)
+
+
 def _prepare_jax_model_and_adapter(
     *,
     project_root: Path,
@@ -153,18 +183,22 @@ def _prepare_jax_model_and_adapter(
     import flax.nnx as nnx
     import jax
     import jax.numpy as jnp
+    try:
+        from scripts.step5_arx.data import PROMPT as runtime_prompt
+    except Exception:
+        runtime_prompt = PROMPT
 
     norm_stats = load_norm_stats(ema2000_dir / "norm_stats.json")
     graph, params_template, frozen_base, _, _, _ = model.load(
         project_root, with_optimizer=False, base_params=str(base_params)
     )
     ema_fp32_flat, _ = load_ema_safetensors_flat(ema2000_dir)
+    params_treedef, params_leaf_keys = _build_state_leaf_mapping(jax, params_template, ema_fp32_flat.keys())
     adapter_np = init_lora_adapter(ema_fp32_flat, rank=rank, alpha=alpha, seed=seed)
 
     # Keep all 52 EMA2000 leaves in bf16 on device as the immutable reference/base state
     # (saves VRAM and ensures frozen initial action_io_time_mlp snapshot is permanently preserved).
     frozen_ema_bf16 = {k: jax.device_put(jnp.asarray(v, dtype=jnp.bfloat16)) for k, v in ema_fp32_flat.items()}
-    # Build nnx.State template matching `params_template` structure for functional merge.
     trainable_jax = dict(
         lora={
             p: dict(
@@ -182,6 +216,9 @@ def _prepare_jax_model_and_adapter(
     return dict(
         graph=graph,
         params_template=params_template,
+        params_treedef=params_treedef,
+        params_leaf_keys=params_leaf_keys,
+        ema_fp32_flat=ema_fp32_flat,
         frozen_base=frozen_base,
         frozen_ema_bf16=frozen_ema_bf16,
         trainable_jax=trainable_jax,
@@ -189,6 +226,7 @@ def _prepare_jax_model_and_adapter(
         param_counts=count_adapter_params(adapter_np),
         policy=policy,
         norm_stats=norm_stats,
+        runtime_prompt=str(runtime_prompt),
         nnx=nnx,
     )
 
@@ -204,10 +242,9 @@ def _adapter_jax_to_numpy(trainable_jax: dict, adapter_config: dict) -> dict:
     )
 
 
-def _merge_ema_state(nnx, params_template, flat_weights: dict):
-    """Replace a fresh copy of `params_template` pure dict with `flat_weights` (JAX-traceable)."""
-    state_copy = nnx.State(_unflatten_slash_dict(flat_weights))
-    return state_copy
+def _merge_ema_state(jax, params_treedef, params_leaf_keys, flat_weights: dict):
+    """Reconstruct an `nnx.State` preserving exact VariableState PyTree structure (JAX-traceable)."""
+    return jax.tree_util.tree_unflatten(params_treedef, [flat_weights[k] for k in params_leaf_keys])
 
 
 def run_rft_training(
@@ -250,6 +287,26 @@ def run_rft_training(
     out_dir.mkdir(parents=True, exist_ok=True)
     require(micro_batch >= 2 and micro_batch % 2 == 0, "micro_batch must be even >= 2 for 50/50 mix")
 
+    t_model_start = time.monotonic()
+    ctx = _prepare_jax_model_and_adapter(
+        project_root=Path(project_root),
+        runtime_root=Path(runtime_root),
+        base_params=Path(base_params),
+        ema2000_dir=Path(ema2000_dir),
+        rank=rank,
+        alpha=alpha,
+        seed=seed,
+    )
+    model_load_s = round(time.monotonic() - t_model_start, 2)
+    runtime_prompt = ctx["runtime_prompt"]
+    print(
+        f"[M3A MODEL READY] trainable={ctx['param_counts']['total_trainable_params']} "
+        f"(lora={ctx['param_counts']['lora_params']}, action_io={ctx['param_counts']['action_io_params']}) | "
+        f"load_s={model_load_s} | prompt={runtime_prompt!r}",
+        flush=True,
+    )
+
+    t_pool_start = time.monotonic()
     pool_manifest = build_rft_positive_pool(
         m2_root=m2_root,
         m1_root=m1_root,
@@ -261,18 +318,18 @@ def run_rft_training(
     require(len(pos_queries) > 0, "empty RFT positive pool")
 
     # Preload 247 positive query npz samples into host RAM (~115 MB total -> eliminates Drive I/O bottleneck).
-    pos_cache = [load_query_npz(q["npz_path"]) for q in pos_queries]
-
-    ctx = _prepare_jax_model_and_adapter(
-        project_root=Path(project_root),
-        runtime_root=Path(runtime_root),
-        base_params=Path(base_params),
-        ema2000_dir=Path(ema2000_dir),
-        rank=rank,
-        alpha=alpha,
-        seed=seed,
+    pos_cache = [load_query_npz(q["npz_path"], prompt=runtime_prompt) for q in pos_queries]
+    pool_preload_s = round(time.monotonic() - t_pool_start, 2)
+    print(
+        f"[M3A POOL READY] eps={pool_manifest['total_episodes']} queries={pool_manifest['total_queries']} "
+        f"(m2={pool_manifest['m2_queries']}, m1={pool_manifest['m1_queries']}) | preload_s={pool_preload_s}",
+        flush=True,
     )
+
     graph = ctx["graph"]
+    params_treedef = ctx["params_treedef"]
+    params_leaf_keys = ctx["params_leaf_keys"]
+    ema_fp32_flat = ctx["ema_fp32_flat"]
     frozen_base = ctx["frozen_base"]
     frozen_ema_bf16 = ctx["frozen_ema_bf16"]
     trainable = ctx["trainable_jax"]
@@ -280,19 +337,27 @@ def run_rft_training(
     policy = ctx["policy"]
     nnx = ctx["nnx"]
 
+    n_replay = max(1, int(round(micro_batch * replay_ratio)))
+    n_pos = micro_batch - n_replay
+    require(n_pos >= 1, "at least 1 positive sample per microbatch required")
+
     tx = optax.chain(optax.clip_by_global_norm(grad_clip), optax.adamw(1.0, weight_decay=weight_decay))
     opt_state = tx.init(trainable)
 
     @jax.jit
-    def grad_step(adp, key, obs, target):
+    def grad_step(adp, f_ema, f_base, key, obs, target):
         def loss_fn(a):
-            merged_flat = apply_lora_to_flat_weights(frozen_ema_bf16, a, config=adapter_cfg, xp=jnp)
-            ema_state = _merge_ema_state(nnx, ctx["params_template"], merged_flat)
-            pi = nnx.merge(graph, ema_state, frozen_base)
+            merged_flat = apply_lora_to_flat_weights(f_ema, a, config=adapter_cfg, xp=jnp)
+            ema_state = _merge_ema_state(jax, params_treedef, params_leaf_keys, merged_flat)
+            pi = nnx.merge(graph, ema_state, f_base)
             pi.train()
-            return jnp.mean(pi.compute_loss(key, obs, target, train=True))
+            per_sample = jnp.mean(pi.compute_loss(key, obs, target, train=True), axis=-1)
+            total_l = jnp.mean(per_sample)
+            rep_l = jnp.mean(per_sample[:n_replay])
+            pos_l = jnp.mean(per_sample[n_replay:])
+            return total_l, (rep_l, pos_l)
 
-        return jax.value_and_grad(loss_fn)(adp)
+        return jax.value_and_grad(loss_fn, has_aux=True)(adp)
 
     @jax.jit
     def accum_add(a, b):
@@ -307,20 +372,27 @@ def run_rft_training(
         return adp, o_state, jnp.array([optax.global_norm(g), optax.global_norm(scaled)])
 
     rng = np.random.default_rng(int(seed))
-    n_replay = max(1, int(round(micro_batch * replay_ratio)))
-    n_pos = micro_batch - n_replay
-    require(n_pos >= 1, "at least 1 positive sample per microbatch required")
-
     t0 = time.monotonic()
+    jit_step1_s = None
     log_path = out_dir / "train_log.jsonl"
     saved_ckpts = []
+    checkpoint_delta_norms = {}
     stop_reason = "completed"
     last_record = None
 
     with Clean150TrainReader(clean150_h5, subset_path=subset_path) as replay_ds:
+        require(
+            replay_ds.prompt == runtime_prompt,
+            f"clean150 H5 prompt mismatch: {replay_ds.prompt!r} != {runtime_prompt!r}",
+        )
+        print(
+            f"[CLEAN150 VERIFIED] episodes={replay_ds.num_episodes} windows={replay_ds.num_windows} "
+            f"leakage_check=PASS",
+            flush=True,
+        )
         for step in range(1, total_steps + 1):
             grad_sum = None
-            micro_losses = []
+            micro_losses, micro_rep, micro_pos = [], [], []
             for micro in range(grad_accum):
                 idx = (step - 1) * grad_accum + micro + 1
                 replay_samples = replay_ds.sample_batch(rng, n_replay)
@@ -331,9 +403,13 @@ def run_rft_training(
                 )
                 obs, target = policy.batch(batch_samples)
                 key = jax.random.fold_in(jax.random.key(seed), idx)
-                loss_val, g = grad_step(trainable, key, obs, target)
+                (loss_val, (rep_val, pos_val)), g = grad_step(
+                    trainable, frozen_ema_bf16, frozen_base, key, obs, target
+                )
                 grad_sum = g if grad_sum is None else accum_add(grad_sum, g)
                 micro_losses.append(float(loss_val))
+                micro_rep.append(float(rep_val))
+                micro_pos.append(float(pos_val))
 
             lr_val = warmup_cosine_lr(
                 step,
@@ -348,14 +424,22 @@ def run_rft_training(
                 raise FloatingPointError(f"Non-finite M3-A update at step {step}")
 
             elapsed_s = time.monotonic() - t0
+            if step == 1:
+                jit_step1_s = round(elapsed_s, 2)
             est_cu = (elapsed_s / 3600.0) * cu_rate_per_hr
+            vram = _device_vram_gb(jax)
             record = dict(
                 mode="M3A_RFT_LORA",
                 step=step,
+                total_loss=round(float(np.mean(micro_losses)), 6),
                 flow_loss=round(float(np.mean(micro_losses)), 6),
+                replay_loss=round(float(np.mean(micro_rep)), 6),
+                rl_pos_loss=round(float(np.mean(micro_pos)), 6),
                 grad_norm=round(float(norms_np[0]), 6),
                 update_norm=round(float(norms_np[1]), 6),
                 learning_rate=lr_val,
+                vram_in_use_gb=vram["vram_in_use_gb"],
+                peak_vram_gb=vram["peak_vram_gb"],
                 elapsed_s=round(elapsed_s, 2),
                 est_cu=round(est_cu, 4),
             )
@@ -367,14 +451,18 @@ def run_rft_training(
 
             if step in checkpoint_steps:
                 adp_np = _adapter_jax_to_numpy(trainable, adapter_cfg)
+                d_norms = compute_adapter_delta_norms(ema_fp32_flat, adp_np)
+                checkpoint_delta_norms[f"step-{step:04d}"] = d_norms
+                ckpt_meta = dict(record, delta_norms=d_norms)
                 ckpt_path = save_incremental_checkpoint(
                     out_dir / f"checkpoints/step-{step:04d}",
                     adp_np,
-                    metadata=record,
+                    metadata=ckpt_meta,
                 )
                 saved_ckpts.append(str(ckpt_path))
+                print(f"[CKPT DELTA_W step-{step:04d}] {json.dumps(d_norms)}", flush=True)
                 if on_checkpoint is not None:
-                    on_checkpoint(step, ckpt_path, record)
+                    on_checkpoint(step, ckpt_path, ckpt_meta)
 
             if (max_minutes is not None and elapsed_s / 60.0 >= max_minutes) or (
                 max_cu is not None and est_cu >= max_cu
@@ -382,21 +470,31 @@ def run_rft_training(
                 stop_reason = "budget_or_time_cap"
                 if step not in checkpoint_steps:
                     adp_np = _adapter_jax_to_numpy(trainable, adapter_cfg)
+                    d_norms = compute_adapter_delta_norms(ema_fp32_flat, adp_np)
+                    checkpoint_delta_norms[f"step-{step:04d}"] = d_norms
                     ckpt_path = save_incremental_checkpoint(
                         out_dir / f"checkpoints/step-{step:04d}",
                         adp_np,
-                        metadata=record,
+                        metadata=dict(record, delta_norms=d_norms),
                     )
                     saved_ckpts.append(str(ckpt_path))
                 break
 
+    train_total_s = round(time.monotonic() - t0, 2)
+    t_export_start = time.monotonic()
     final_adapter = _adapter_jax_to_numpy(trainable, adapter_cfg)
     export_manifest = export_merged_ema_safetensors(
         ema2000_dir,
         final_adapter,
         out_dir / "merged_ema_safetensors",
-        metadata=dict(mode="M3A_RFT_LORA", final_step=last_record["step"], stop_reason=stop_reason),
+        metadata=dict(
+            mode="M3A_RFT_LORA",
+            final_step=last_record["step"],
+            stop_reason=stop_reason,
+            delta_norms=compute_adapter_delta_norms(ema_fp32_flat, final_adapter),
+        ),
     )
+    export_s = round(time.monotonic() - t_export_start, 2)
     summary = dict(
         stage="M3A_RFT_LORA",
         stop_reason=stop_reason,
@@ -405,6 +503,15 @@ def run_rft_training(
         pool_queries=pool_manifest["total_queries"],
         pool_manifest_sha256=pool_manifest["manifest_sha256"],
         saved_checkpoints=saved_ckpts,
+        checkpoint_delta_norms=checkpoint_delta_norms,
+        timings_s=dict(
+            model_load_s=model_load_s,
+            pool_preload_s=pool_preload_s,
+            jit_step1_s=jit_step1_s,
+            train_steps_2_to_end_s=round(train_total_s - (jit_step1_s or 0.0), 2),
+            train_total_s=train_total_s,
+            fp32_merge_export_s=export_s,
+        ),
         export_dir=str(out_dir / "merged_ema_safetensors"),
         export_sha256=export_manifest["export_sha256"],
         modified_leaves=export_manifest["modified_leaves"],
@@ -456,6 +563,26 @@ def run_dpo_training(
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    t_model_start = time.monotonic()
+    ctx = _prepare_jax_model_and_adapter(
+        project_root=Path(project_root),
+        runtime_root=Path(runtime_root),
+        base_params=Path(base_params),
+        ema2000_dir=Path(ema2000_dir),
+        rank=rank,
+        alpha=alpha,
+        seed=seed,
+    )
+    model_load_s = round(time.monotonic() - t_model_start, 2)
+    runtime_prompt = ctx["runtime_prompt"]
+    print(
+        f"[M3B MODEL READY] trainable={ctx['param_counts']['total_trainable_params']} "
+        f"(lora={ctx['param_counts']['lora_params']}, action_io={ctx['param_counts']['action_io_params']}) | "
+        f"load_s={model_load_s} | prompt={runtime_prompt!r}",
+        flush=True,
+    )
+
+    t_pool_start = time.monotonic()
     dpo_manifest = build_dpo_window_pairs(
         m2_root=m2_root,
         m1_root=m1_root,
@@ -468,18 +595,13 @@ def run_dpo_training(
 
     # Preload unique npz files referenced by aligned key-window pairs into host RAM.
     unique_paths = sorted({p["chosen_npz"] for p in q_pairs} | {p["rejected_npz"] for p in q_pairs})
-    npz_cache = {path: load_query_npz(path) for path in unique_paths}
+    npz_cache = {path: load_query_npz(path, prompt=runtime_prompt) for path in unique_paths}
+    pool_preload_s = round(time.monotonic() - t_pool_start, 2)
 
-    ctx = _prepare_jax_model_and_adapter(
-        project_root=Path(project_root),
-        runtime_root=Path(runtime_root),
-        base_params=Path(base_params),
-        ema2000_dir=Path(ema2000_dir),
-        rank=rank,
-        alpha=alpha,
-        seed=seed,
-    )
     graph = ctx["graph"]
+    params_treedef = ctx["params_treedef"]
+    params_leaf_keys = ctx["params_leaf_keys"]
+    ema_fp32_flat = ctx["ema_fp32_flat"]
     frozen_base = ctx["frozen_base"]
     # Immutable reference snapshot: includes frozen initial action_io_time_mlp and zero LoRA delta.
     frozen_ema_bf16 = ctx["frozen_ema_bf16"]
@@ -488,23 +610,23 @@ def run_dpo_training(
     policy = ctx["policy"]
     nnx = ctx["nnx"]
 
-    ref_ema_state = _merge_ema_state(nnx, ctx["params_template"], frozen_ema_bf16)
+    ref_ema_state = _merge_ema_state(jax, params_treedef, params_leaf_keys, frozen_ema_bf16)
 
     tx = optax.chain(optax.clip_by_global_norm(grad_clip), optax.adamw(1.0, weight_decay=weight_decay))
     opt_state = tx.init(trainable)
 
     @jax.jit
-    def grad_step(adp, key_dpo, key_sft, obs_w, tgt_w, obs_l, tgt_l, obs_r, tgt_r):
+    def grad_step(adp, f_ema, f_ref_state, f_base, key_dpo, key_sft, obs_w, tgt_w, obs_l, tgt_l, obs_r, tgt_r):
         # Zero-copy immutable reference forward under shared `(time, noise)` key_dpo & train=False.
-        pi_ref = nnx.merge(graph, ref_ema_state, frozen_base)
+        pi_ref = nnx.merge(graph, f_ref_state, f_base)
         pi_ref.eval()
         ref_w = jax.lax.stop_gradient(jnp.mean(pi_ref.compute_loss(key_dpo, obs_w, tgt_w, train=False), axis=-1))
         ref_l = jax.lax.stop_gradient(jnp.mean(pi_ref.compute_loss(key_dpo, obs_l, tgt_l, train=False), axis=-1))
 
         def loss_fn(a):
-            merged_flat = apply_lora_to_flat_weights(frozen_ema_bf16, a, config=adapter_cfg, xp=jnp)
-            ema_state = _merge_ema_state(nnx, ctx["params_template"], merged_flat)
-            pi = nnx.merge(graph, ema_state, frozen_base)
+            merged_flat = apply_lora_to_flat_weights(f_ema, a, config=adapter_cfg, xp=jnp)
+            ema_state = _merge_ema_state(jax, params_treedef, params_leaf_keys, merged_flat)
+            pi = nnx.merge(graph, ema_state, f_base)
             # DPO comparison uses train=False + identical key_dpo so step-0 diff == 0.0 identically.
             pi.eval()
             pi_w = jnp.mean(pi.compute_loss(key_dpo, obs_w, tgt_w, train=False), axis=-1)
@@ -539,12 +661,18 @@ def run_dpo_training(
 
     rng = np.random.default_rng(int(seed))
     t0 = time.monotonic()
+    jit_step1_s = None
     log_path = out_dir / "train_log.jsonl"
     saved_ckpts = []
+    checkpoint_delta_norms = {}
     stop_reason = "completed"
     last_record = None
 
     with Clean150TrainReader(clean150_h5, subset_path=subset_path) as replay_ds:
+        require(
+            replay_ds.prompt == runtime_prompt,
+            f"clean150 H5 prompt mismatch: {replay_ds.prompt!r} != {runtime_prompt!r}",
+        )
         for step in range(1, total_steps + 1):
             grad_sum = None
             totals, dpos, sfts, accs, margins, logits = [], [], [], [], [], []
@@ -564,7 +692,18 @@ def run_dpo_training(
                 key_dpo = jax.random.fold_in(jax.random.key(seed + 1000), idx)
                 key_sft = jax.random.fold_in(jax.random.key(seed + 2000), idx)
                 (tot_val, aux_vals), g = grad_step(
-                    trainable, key_dpo, key_sft, obs_w, tgt_w, obs_l, tgt_l, obs_r, tgt_r
+                    trainable,
+                    frozen_ema_bf16,
+                    ref_ema_state,
+                    frozen_base,
+                    key_dpo,
+                    key_sft,
+                    obs_w,
+                    tgt_w,
+                    obs_l,
+                    tgt_l,
+                    obs_r,
+                    tgt_r,
                 )
                 grad_sum = g if grad_sum is None else accum_add(grad_sum, g)
                 l_dpo, l_sft, dpo_acc, im_vec, lg_vec = aux_vals
@@ -588,7 +727,10 @@ def run_dpo_training(
                 raise FloatingPointError(f"Non-finite M3-B update at step {step}")
 
             elapsed_s = time.monotonic() - t0
+            if step == 1:
+                jit_step1_s = round(elapsed_s, 2)
             est_cu = (elapsed_s / 3600.0) * cu_rate_per_hr
+            vram = _device_vram_gb(jax)
             m_arr = np.asarray(margins, dtype=np.float64)
             l_arr = np.asarray(logits, dtype=np.float64)
             record = dict(
@@ -605,6 +747,8 @@ def run_dpo_training(
                 grad_norm=round(float(norms_np[0]), 6),
                 update_norm=round(float(norms_np[1]), 6),
                 learning_rate=lr_val,
+                vram_in_use_gb=vram["vram_in_use_gb"],
+                peak_vram_gb=vram["peak_vram_gb"],
                 elapsed_s=round(elapsed_s, 2),
                 est_cu=round(est_cu, 4),
             )
@@ -616,14 +760,18 @@ def run_dpo_training(
 
             if step in checkpoint_steps:
                 adp_np = _adapter_jax_to_numpy(trainable, adapter_cfg)
+                d_norms = compute_adapter_delta_norms(ema_fp32_flat, adp_np)
+                checkpoint_delta_norms[f"step-{step:04d}"] = d_norms
+                ckpt_meta = dict(record, delta_norms=d_norms)
                 ckpt_path = save_incremental_checkpoint(
                     out_dir / f"checkpoints/step-{step:04d}",
                     adp_np,
-                    metadata=record,
+                    metadata=ckpt_meta,
                 )
                 saved_ckpts.append(str(ckpt_path))
+                print(f"[CKPT DELTA_W step-{step:04d}] {json.dumps(d_norms)}", flush=True)
                 if on_checkpoint is not None:
-                    on_checkpoint(step, ckpt_path, record)
+                    on_checkpoint(step, ckpt_path, ckpt_meta)
 
             if (max_minutes is not None and elapsed_s / 60.0 >= max_minutes) or (
                 max_cu is not None and est_cu >= max_cu
@@ -631,14 +779,18 @@ def run_dpo_training(
                 stop_reason = "budget_or_time_cap"
                 if step not in checkpoint_steps:
                     adp_np = _adapter_jax_to_numpy(trainable, adapter_cfg)
+                    d_norms = compute_adapter_delta_norms(ema_fp32_flat, adp_np)
+                    checkpoint_delta_norms[f"step-{step:04d}"] = d_norms
                     ckpt_path = save_incremental_checkpoint(
                         out_dir / f"checkpoints/step-{step:04d}",
                         adp_np,
-                        metadata=record,
+                        metadata=dict(record, delta_norms=d_norms),
                     )
                     saved_ckpts.append(str(ckpt_path))
                 break
 
+    train_total_s = round(time.monotonic() - t0, 2)
+    t_export_start = time.monotonic()
     final_adapter = _adapter_jax_to_numpy(trainable, adapter_cfg)
     export_manifest = export_merged_ema_safetensors(
         ema2000_dir,
@@ -651,8 +803,10 @@ def run_dpo_training(
             active_dim_scale=active_dim_scale,
             final_step=last_record["step"],
             stop_reason=stop_reason,
+            delta_norms=compute_adapter_delta_norms(ema_fp32_flat, final_adapter),
         ),
     )
+    export_s = round(time.monotonic() - t_export_start, 2)
     summary = dict(
         stage="M3B_FLOW_DPO_LORA",
         stop_reason=stop_reason,
@@ -665,6 +819,15 @@ def run_dpo_training(
         dpo_aligned_query_pairs=dpo_manifest["aligned_query_pairs_total"],
         dpo_manifest_sha256=dpo_manifest["manifest_sha256"],
         saved_checkpoints=saved_ckpts,
+        checkpoint_delta_norms=checkpoint_delta_norms,
+        timings_s=dict(
+            model_load_s=model_load_s,
+            pool_preload_s=pool_preload_s,
+            jit_step1_s=jit_step1_s,
+            train_steps_2_to_end_s=round(train_total_s - (jit_step1_s or 0.0), 2),
+            train_total_s=train_total_s,
+            fp32_merge_export_s=export_s,
+        ),
         export_dir=str(out_dir / "merged_ema_safetensors"),
         export_sha256=export_manifest["export_sha256"],
         modified_leaves=export_manifest["modified_leaves"],

@@ -1,12 +1,10 @@
-# π₀.₅ → ARX-X5 第二阶段开发交接
+# 交接事件检测与重规划的离线实验
 
-2026-12-22 · experiment/transfer-events · **T0–T2 本地完成，等待确认。未进入 T3。**
+记录 2026-12-22 的 T0–T2 CPU 实验，基于提交 `a2ee356` 的原始评测及轨迹。T0 重算初始结果和夹爪指令时序，T1 实现固定与事件触发的动作前缀，T2 比较检测器的抗噪性和跨块容差。
 
-**T2 更新（v1.1.0-rc.2 本地封板）**　[抗噪对照与 T2 本地封板说明](noise_comparison.md) 补齐了全组漏检归因、负例定位安全、C 组消融、独立边界崩溃曲线、短窗口 `Late` 重合统计、跨块驱动目标容差修复（`2e-3` 臂 / `1e-4` 夹爪，`strict` 保持精确）及端到端 `detector` 透传封板检查。下文为原提交 `3229f65` 的首轮记录。旧检测器命名为 strict，新计划默认 stable，三行确认 slow3 单列，`wide` 在全部正式入口拦截。仍止于 T2，未进入 T3。
+首轮代码见提交 `3229f65`。[抗噪对照](noise_comparison.md)记录了后续验证，包括短窗口内的时机重合，以及臂关节 `2e-3`、夹爪 `1e-4` 的跨块驱动目标容差。`stable` 是默认检测器，`slow3` 用于三行确认对照，`strict` 用于复核早期计划，`wide` 仅用于离线分析。
 
-起点为干净的独立 Worktree。HEAD 与本地 main 当时均为 `a2ee3569d6ef1186cbd26c246dfe1bd5e3df7936`。按桌面项目详细说明与 Orca 交接版 v2.0 核对了本地 GitHub 仓库副本。全程只用本机 CPU 和现有文件。未连接 Colab、启动云端、运行真实仿真、调用模型、使用加速器、挂载 Drive、传输数据、推送或合并。未改桌面材料、原始九脚本快照、research/final_20261126、media/final-arx 或 main。
-
-[可重建离线报告](cpu_audit.md) · [控制与配对协议](protocol.md) · [运行缺口和下次清单](runtime_gaps.md) · [未执行 Notebook](../../notebooks/arx_g4.ipynb)
+[离线报告](cpu_audit.md) · [控制与配对协议](protocol.md) · [运行环境预检记录](colab_preflight_notes.md) · [后续 A100 实测](f15_failure_analysis.md)
 
 ## T0 核查结果
 
@@ -31,7 +29,7 @@
 |×3|12|2|
 |×4|0|0|
 
-最小片段均取 c=3、r=4，行 0–5。右爪为 [1, 0.1, 0, 0, 0, 0]。原速噪声左爪约 [0.000110, 0, 0.000143, 0.000079, 0.075215, 0.150944]，前段误判 early_release。无噪四倍减速左爪 [0, 0, 0, 0, 0.01884425, 0.0376885]，累计不足 0.05。保留交接版阈值，不用测试结果反向调参。未来先在 F15 预测上核查早放、微小波动、状态不一致和错过机会的比例，若修改规则需另记协议。测试通过仅表示实现和既定断言一致。
+最小片段均取 c=3、r=4，行 0–5。右爪为 [1, 0.1, 0, 0, 0, 0]。原速噪声左爪约 [0.000110, 0, 0.000143, 0.000079, 0.075215, 0.150944]，前段误判 early_release。无噪四倍减速左爪 [0, 0, 0, 0, 0.01884425, 0.0376885]，累计不足 0.05。这组对照沿用预设检测阈值。未来先在 F15 预测上核查早放、微小波动、状态不一致和错过机会的比例，若修改规则需另记协议。测试通过仅表示实现和既定断言一致。
 
 ## T2 统计、计划和模板
 
@@ -40,23 +38,19 @@
 - 100 对纯合成表 a/b/c/d=60/12/8/20。B=68%（Wilson 58.34–76.33%），C=72%（62.51–79.86%），净增 4 个百分点（配对 bootstrap −5 至 +13），精确 McNemar p=0.503445。该表只验算统计实现，与 H 无关。
 - pilot.py 与 probes.py 由关闭模板调度。00–07 含批准说明、默认关闭、硬件、探测、加载、首场、短批、清理。无自动连接、下载、挂载或续租。只对文件做 JSON、AST 和 nbformat 检查。超时、阶段、归档读回、篡改和断点测试均用假对象及临时目录。手动核实渲染设备和最终释放，模板不能替代计费确认。真实握手、G4 和物理闭环均未测。
 
-## 重跑与交付
+## 重算和测试
 
-仓库外本机输出目录为 `$HOME/transfer-events-cpu.5n1xZBWS`。主文件为 checks.log、runtime.json、L.json、D1.json 和 audit/ 下的 events.csv、coverage.json、offsets.json、pace15.json、cpu_audit.md。events.csv 含表头共 251 行，SHA-256 为 `51552b317d10f70635fe01f93ce44bf57dc707ad46c3268a23b2d3eadf155964`。部署清单摘要见 runtime.json，覆盖新增文件。离线报告和备选标定已与重跑输出逐字节比对。
+离线运行生成 checks.log、runtime.json、L.json、D1.json 和 audit/ 下的 events.csv、coverage.json、offsets.json、pace15.json、cpu_audit.md。events.csv 含表头共 251 行，SHA-256 为 `51552b317d10f70635fe01f93ce44bf57dc707ad46c3268a23b2d3eadf155964`。部署清单摘要见 runtime.json，覆盖新增文件。离线报告和备选标定已与重跑输出逐字节比对。
 
 在分支根目录执行下列轻量命令。使用已有 NumPy 2.3.5 和 SciPy 1.16.3 的 Python 3.13 环境。PY 可改为同版本解释器。未提供桌面源时，审计会输出 clean150 部分并明确非零退出。
 
 ```bash
 set -eu
-export ARCHIVE="$HOME/Desktop/跨本体"
-export AUDIT="$ARCHIVE/04_代码仓库与复现检查/pi05-recovery-audit"
-export PY=/opt/anaconda3/bin/python
+export AUDIT=/path/to/pi05-recovery-audit
+export PY=/path/to/python3.13
 export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 export JAX_PLATFORMS=cpu CUDA_VISIBLE_DEVICES=""
 export RUN_ROOT="$(mktemp -d "$HOME/transfer-events-cpu.XXXXXXXX")"
-git --no-optional-locks status --short --branch
-git rev-parse HEAD main
-git rev-parse --verify 'a2ee3569d6ef1186cbd26c246dfe1bd5e3df7936^{commit}'
 python3 -B scripts/verify_final_archive.py
 python3 -B scripts/check_final_ema_static.py
 python3 -B -m unittest discover -s tests -p 'test_final_ema_loading.py'
@@ -74,6 +68,6 @@ cmp "$RUN_ROOT/audit/pace15.json" experiments/transfer_events/configs/pace15.jso
 git diff --exit-code a2ee356 -- experiments/final_clean150_ema/snapshot_20261126 research/final_20261126 media/final-arx
 ```
 
-本次上述检查退出码均为 0。旧静态检查覆盖 11 个脚本并报告缺包。原归档通过，旧加载测试 8/8，原候选校验自测接受 100 个合成回执并按预期拒绝异常和缺失。新增测试 27/27，无跳过。Ruff 检查通过。交接版附录 A、C 亦独立运行通过。原归档脚本输出的 Notebook terminated 指历史关闭记录。
+本次上述检查退出码均为 0。旧静态检查覆盖 11 个脚本并报告缺包。原归档通过，旧加载测试 8/8，原候选校验自测接受 100 个合成回执并按预期拒绝异常和缺失。新增测试 27/27，无跳过。Ruff 检查通过。时序分析使用的附录 A 和 C 也分别通过检查。
 
-**下一步等待确认。** 最小可选范围为专用 G4 环境探测。若另外批准模型和三场试跑，按 [清单](runtime_gaps.md) 仅做 L/F15 的 0、3、5，遇不一致即暂停。没有新实测成功率，也没有 D1 入选方案。
+这一轮只运行了 CPU 离线检查。完整 F15 仿真结果和取消 D1 的原因见 [A100 实测报告](f15_failure_analysis.md)。

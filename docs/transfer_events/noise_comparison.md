@@ -117,14 +117,14 @@ strict 在 ±0.0002 下另有 3 个错行。**注意：旧 100 条轨迹 15 偏�
 |随机时序 1,600 例|372|211（56.7%）|69（18.5%）|229（61.6%）|43（11.6%）|
 |独立边界 2,000 例（`d∈[2,9]`）|1,183|770（65.1%）|166（14.0%）|982（83.0%）|3（0.3%）|
 
-## T2 本地封板说明
+## T2 检测器配置
 
 1. **检测器冻结建议**：正式默认采用 `stable`（容差 `0.0005`，保留两行累计 `>0.05`）；`strict` 保留作旧计划复核与配对基线；`slow3` 仅作显式慢速消融（确认行扩展至 `r+2 <= K0+1`）；`wide` 仅限离线对比脚本，已在 `Config`、`plan.py`、`plan_transfer_runs.py`、`run_episode.py`、`pilot.py` 全部正式入口硬拦截。当前停止一切合成阈值调参。
-2. **跨块 `state_mismatch` 核查与最小修复**：经只读核查桌面归档 `step5-arx-lora/scripts/step5_arx/adapter.py` 与锁定 `PACE/envs/_base_task.py`、`envs/robot/robot.py`、`envs/robot/planner.py` 确认：`native_observation(obs)["state"]` 读取 `obs["joint_action"]["vector"]`，来自 `get_left/right_arm_jointState()`，即 **驱动目标**（臂关节 0:6/7:13 为 SAPIEN PhysX `joint.get_drive_target()`，夹爪 6/13 为 `left/right_gripper_val`），**不是实测 `qpos`**。但 `take_action(..., action_type='qpos')` 对臂关节经 `mplib.TOPP(..., 1/250)` 重采样（且 `TOPP` 失败或 0 步时跳过 `set_arm_joints`）并经 PhysX float32 存取，夹爪经 `np.linspace` 与 `np.clip`，因此 `history.tail[-1]` 与下一轮 `state` 存在非零微小残差，原 `np.array_equal` 会误杀真实闭环中的跨块 `c=1`。已按最小显式方案修复：
+2. **跨块 `state_mismatch` 核查与最小修复**：经只读核查原始 ARX 适配器 `step5-arx-lora/scripts/step5_arx/adapter.py` 与锁定 `PACE/envs/_base_task.py`、`envs/robot/robot.py`、`envs/robot/planner.py` 确认：`native_observation(obs)["state"]` 读取 `obs["joint_action"]["vector"]`，来自 `get_left/right_arm_jointState()`，即 **驱动目标**（臂关节 0:6/7:13 为 SAPIEN PhysX `joint.get_drive_target()`，夹爪 6/13 为 `left/right_gripper_val`），**不是实测 `qpos`**。但 `take_action(..., action_type='qpos')` 对臂关节经 `mplib.TOPP(..., 1/250)` 重采样（且 `TOPP` 失败或 0 步时跳过 `set_arm_joints`）并经 PhysX float32 存取，夹爪经 `np.linspace` 与 `np.clip`，因此 `history.tail[-1]` 与下一轮 `state` 存在非零微小残差，原 `np.array_equal` 会误杀真实闭环中的跨块 `c=1`。已按最小显式方案修复：
    - `strict` 保持逐位 `np.array_equal`，确保旧基线与历史回执可精确复现；
-   - `stable` / `slow3` 启用分通道容差：`CROSS_BLOCK_ARM_ATOL = 2e-3`（吸收 TOPP 末端离散化/float32/极小步跳过残差）、`CROSS_BLOCK_GRIPPER_ATOL = 1e-4`（严于 `0.0005` 噪声带，吸收浮点往返同时拦截真实夹爪偏差）；
+   - `stable` / `slow3` 启用分通道容差：`CROSS_BLOCK_ARM_ATOL = 2e-3`（吸收 TOPP 末端离散化/float32/极小步跳过残差）、`CROSS_BLOCK_GRIPPER_ATOL = 1e-4`（低于 `0.0005` 噪声带，用于容纳浮点往返误差）；
    - 已单测覆盖 `1e-5` 全维漂移、`1e-3` 臂漂移通过，`1e-2`/大跳变及 `5e-4` 以上夹爪不匹配拒绝，以及 `summarize_pairs.py` 多查询回执重放与 `history.query_index` 一致性。
-3. **协议透传封板确认**：`detector` 已在 `policies.py`、`common.py`（`protocol_detector` 仅允许无版本旧 L/D1 缺省为 `strict`，D2/H 缺字段报错）、`plan.py`（`freeze_inputs`/`validate_freeze`/`build`/`verify_plan`）、`plan_transfer_runs.py`、`run_episode.py`（CLI 与 `Controller`）、`pilot.py` + `configs/pilot.example.json`（`guard` 提前拦截非法值并向 `run_episode` 显式传 `--detector`）、`summarize_pairs.py`（按协议版本重放并校验 `decisions.jsonl`）与静态未执行 `notebooks/arx_g4.ipynb` 全链路贯通。
+3. **检测器配置传递**：`detector` 已在 `policies.py`、`common.py`（`protocol_detector` 仅允许无版本旧 L/D1 缺省为 `strict`，D2/H 缺字段报错）、`plan.py`（`freeze_inputs`/`validate_freeze`/`build`/`verify_plan`）、`plan_transfer_runs.py`、`run_episode.py`（CLI 与 `Controller`）、`pilot.py` + `configs/pilot.example.json`（`guard` 提前拦截非法值并向 `run_episode` 显式传 `--detector`）、`summarize_pairs.py`（按协议版本重放并校验 `decisions.jsonl`）与静态未执行 `notebooks/arx_g4.ipynb` 全链路贯通。
 4. **进入 GPU L 阶段（历史 10 场 F15 复现）只读评估 `query-*.npz` 的最小检查清单**：
    - [ ] **通道基线抖动**：统计左爪闭合稳态段（右爪闭合前及交接前）相邻差分 `|Δleft|` 与跨步累计偏移的分位数（P50/P95/P99/Max），核对是否落在 `±0.0002`（容差 `0.0005`）内，以及是否存在 AR(1) 低频漂移。
    - [ ] **右爪阈值穿越形态**：统计右爪跨越 `0.05` 时的单步落差与 `0.05 ± 0.002` 邻域停留行数，确认是否触及 `right_chatter` 或右爪崩溃区（`±0.0005`）。
@@ -136,9 +136,8 @@ strict 在 ±0.0002 下另有 3 个错行。**注意：旧 100 条轨迹 15 偏�
 ## 复算与测试
 
 ```bash
-export ARCHIVE="$HOME/Desktop/跨本体"
-export AUDIT="$ARCHIVE/04_代码仓库与复现检查/pi05-recovery-audit"
-export PY=/opt/anaconda3/bin/python
+export AUDIT=/path/to/pi05-recovery-audit
+export PY=/path/to/python3.13
 export PYTHONPATH="$AUDIT/PACE/pace/src"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 export CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu
@@ -148,6 +147,6 @@ export RUN_ROOT="$(mktemp -d "$HOME/transfer-noise-cpu.XXXXXXXX")"
 "$PY" -B scripts/plan_transfer_runs.py --split D1 --detector stable --out "$RUN_ROOT/D1-stable.json"
 ```
 
-本次目录为 `$HOME/transfer-noise-cpu.aVgd4ews`。paired 下 comparison.json 含各组计数与相对 strict 的逐例转移，四份 CSV 用组内 index 配对，含预测行号、拒绝原因与三种执行长度。test.log 保存测试输出。新生成的 L、D1 三种对照计划均为 dry-run，未选定 E，未运行场景。各 D1 文件是备选协议，不能合计场次。
+输出目录 `paired/` 下的 `comparison.json` 含各组计数与相对 strict 的逐例转移，四份 CSV 用组内 index 配对，含预测行号、拒绝原因与三种执行长度。test.log 保存测试输出。新生成的 L、D1 三种对照计划均为 dry-run，未选定 E，未运行场景。各 D1 文件是备选协议，不能合计场次。
 
 33 项 transfer 测试和 8 项原加载器测试全部通过。原归档、静态检查、Ruff 通过。原离线报告和 PACE15 标定与重算内容逐字节相同。运行时指纹已更新。新旧版本的草案和回执不能混用。无 detector 字段的旧 L/D1 按 strict 复核。

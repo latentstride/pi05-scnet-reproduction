@@ -1,10 +1,10 @@
-# Final clean150 EMA: inference entry points and experiment snapshot
+# ARX-X5 EMA2000 训练和推理
 
 最终模型：新 150-clean Train、EMA step-2000、H50/K15。原始 seed 0–9 的已归档结果为 10/10 抓起、8/10 独立交接、7/10 RoboTwin 官方成功，详见[最终报告](../../docs/final_20261126/final_experiment_report.md)。
 
-**HF safetensors 加载入口已静态接线，尚未在全新云端环境重跑全套 10-seed。** 新入口的本地语法、导入接线与小型契约测试不能替代真实大权重加载、GPU 推理或物理闭环验收；既有 7/10 成绩来自原 Orbax EMA 实验。
+原 Orbax EMA 实验的官方成功为 7/10。后续 Colab A100 通过 safetensors EMA 分片加载同一权重，固定 K15 复跑达到 8/10。两次逐场结果见 [A100 复跑报告](../../docs/transfer_events/f15_failure_analysis.md)。
 
-## External dependencies
+## 运行依赖
 
 |组件|固定版本 / 来源|
 |---|---|
@@ -20,7 +20,7 @@
 
 还需提供原部署环境 `step5-execution-aligned` 中的 `scripts.step5_arx`（NativePolicy/NativeAdapter、读取器与 Session），训练入口另需 `lifecycle.write`。这些外部运行模块和大资产未完整打包；本目录不是一个无外部依赖的一键安装包。不要从已废弃的 G2/K4 控制器导入评测执行逻辑。
 
-## HF safetensors inference
+## 使用 safetensors 权重
 
 在账号授权下预先下载私有模型备份目录，并另行取得固定 PACE 基座。入口仅读本地文件，不自动下载、不读取或写入 Token。权重目录需包含：
 
@@ -47,7 +47,7 @@ python experiments/final_clean150_ema/serve_ema.py \
 
 默认读取同一 HF 目录的 `norm_stats.json`，可用 `--norm-stats` 显式指定。必须使用该权重配对的统计，不能替换为早期 40-clean 的统计。训练输入 state 与专家 drive target 一致；12 臂关节增量相对同一 state，夹爪为绝对标量 0 闭 / 1 开，输出解码回原生 14 维。未套用冻结 Aloha 的视觉或动作重定向。
 
-## Orbax compatibility
+## 使用 Orbax checkpoint
 
 原位置参数调用保持可用：
 
@@ -59,7 +59,7 @@ python experiments/final_clean150_ema/serve_ema.py \
 
 也可用 `--orbax-checkpoint /path/to/checkpoints/step-2000` 指定包含 `ema` 分区的 checkpoint。`--base-params` 或 `PI05_BASE_PARAMS` 可显式指定基座 params；未指定时保留原安装校验与缓存布局兼容。服务默认 `127.0.0.1:52060`，可通过 `--host`、`--port` 修改。
 
-## Native evaluation and configurable paths
+## 原生评测和训练数据
 
 ```bash
 python experiments/final_clean150_ema/evaluate_native.py \
@@ -71,7 +71,7 @@ python experiments/final_clean150_ema/evaluate_native.py \
 
 训练入口的 `--dataset` / `PI05_DATASET` 指定 H5；`prepare150.py` 的 `--source` / `PI05_SOURCE_H5`、`--dataset` / `PI05_DATASET`、`--collection-manifest` / `PI05_COLLECTION_MANIFEST` 分别指定已有 190-clean 容器、新输出 H5、采集清单。它仅重现原提取流程，不能用 HF 的 Train-only 导出替代含原 Val/Test 的 190-clean 输入。所有位置由参数或环境提供，不依赖旧 Notebook 机器路径。
 
-## Immutable evidence and local checks
+## 原始脚本与本地检查
 
 [snapshot_20261126/](snapshot_20261126/) 保留原实验 9 个脚本的精确字节，继续匹配原 [source-provenance.json](../../research/final_20261126/source-provenance.json)。父目录是后续工程化入口；实验结果 JSON、CSV、权重身份和原始来源哈希未改写。80/20 采样以实际分支及训练身份为准，快照顶部的旧 half 描述不代表最终比例。
 

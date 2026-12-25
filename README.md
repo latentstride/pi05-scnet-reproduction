@@ -1,71 +1,53 @@
-# π₀.₅ → ARX-X5 跨本体迁移与微调
+# π₀.₅ 跨本体迁移与 ARX-X5 微调
 
-**RoboTwin handover_block 最终实测：10/10 自主抓起、8/10 右手独立交接、7/10（70%）官方完整任务成功。**
+把 PACE 的 π₀.₅ `handover_block` 策略适配到 RoboTwin 2.0 的 ARX-X5 双臂机器人。实验包括 OpenPI/LIBERO 功能复现、冻结 Aloha 策略的 FK/IK 动作映射，以及用 ARX-X5 专家示范微调。最终模型用 150 条目标本体示范训练，从三路实时仿真图像和机器人状态生成动作。
 
-最佳节点为 **新150-clean、纯 Flow Matching、EMA step-2000、H50/K15**。使用实时ARX三路图像与状态，从每个seed原始初态自主执行抓取、交接和放置；稳定净抬升161.08–212.80mm。结果来自目标本体示范微调后的π₀.₅，冻结Aloha→ARX映射实验单独记录。
+|RoboTwin 仿真，seed 0–9|自主抓起|右手独立接管|官方任务成功|
+|---|---:|---:|---:|
+|11 月原始 EMA2000 评测|10/10|8/10|**7/10**|
+|12 月 Colab A100 固定 K15 复跑|10/10|10/10|**8/10**|
 
-[最终七阶段实验报告](docs/final_20261126/final_experiment_report.md) · [完整逐场对照](research/final_20261126/comparison.md) · [机器可读结果](research/final_20261126/comparison.json) · [展示录像](media/final-arx/README.md) · [证据索引](docs/final_20261126/evidence_index.md)
+两次评测均使用 H50/K15（一次预测 50 行动作，执行前 15 行后重新观测），以 RoboTwin 的 `env.check_success()` 判定完整抓取、交接和放置。两次使用相同的 10 个仿真 seed，0–4 曾用于开发。在 A100 复跑中，seed 6 本次成功，seed 3 和 4 仍失败。8/10 对应固定 K15 基线。交接事件检测只用于诊断，动态重规划对照后来取消。
 
-## 同口径原生评测
+[11 月原始实验报告](docs/final_20261126/final_experiment_report.md) · [12 月 A100 复跑与失败分析](docs/transfer_events/f15_failure_analysis.md) · [逐场数据与训练对照](research/final_20261126/comparison.md)
 
-全部为600行动作上限、原生`env.take_action(..., action_type="qpos")`及`env.check_success()`，保留重力补偿和PhysX接触，绕开G2自定义提前熔断；无专家接管、人工对准或夹爪覆盖。
+## 仿真录像
 
-|模型|K|seed|抓起|右手独立交接|官方完整成功|
-|---|---:|---|---:|---:|---:|
-|混合ARX/Aloha LoRA step0600|15|0–4|5/5|0/5|0/5|
-|旧190-clean辅助损失 step2500|4|0–4|5/5|4/5|0/5|
-|同一旧step2500|25|0–4|4/5|1/5|1/5|
-|同一旧step2500|15|0–4|3/5|3/5|2/5|
-|**新150-clean纯Flow/EMA step2000**|**15**|**0–4**|**5/5**|**4/5**|**3/5**|
-|同一新EMA补测|15|5–9|5/5|4/5|4/5|
-|**最终合并**|**15**|**0–9**|**10/10**|**8/10**|**7/10**|
+录像来自 11 月原始评测，每行动作采一帧，以 10 fps 播放。物理持物时长按仿真步计。
 
-2000步达到预设3/5早停条件，未继续3000步。seed0–4属于历史开发摸底初态，扩测5–9结果与首五场分别保留。HDF5原Val/Test划分始终不变。新旧方案涉及多项共同改变，表中不把联合收益拆成某一项的独立因果效果。
+- [seed 0 完整成功](media/final-arx/ema2000-k15-seed-0-success.mp4)
+- [seed 5 完整成功](media/final-arx/ema2000-k15-seed-5-success.mp4)
+- [seed 9 完整成功](media/final-arx/ema2000-k15-seed-9-success.mp4)
+- [seed 3 完成交接，放置超出容差](media/final-arx/ema2000-k15-seed-3-failure.mp4)
 
-## 代表录像
+![仿真 seed 0 完成放置后的画面](media/final-arx/ema2000-k15-seed-0-success-final.png)
 
-- [seed0：完整成功](media/final-arx/ema2000-k15-seed-0-success.mp4)
-- [seed5：扩测完整成功](media/final-arx/ema2000-k15-seed-5-success.mp4)
-- [seed9：扩测完整成功](media/final-arx/ema2000-k15-seed-9-success.mp4)
-- [seed3：交接完成、放置偏出目标](media/final-arx/ema2000-k15-seed-3-failure.mp4)
+## 数据、训练与评测
 
-![成功seed0最终帧](media/final-arx/ema2000-k15-seed-0-success-final.png)
+- **数据适配。** 训练集使用 150 条 CuRobo 生成的 ARX-X5 专家轨迹，按六个任务阶段标记。保留原 HDF5 的 Val/Test 划分，归一化的 q01/q99 只用 Train 计算。动作含 12 个臂关节增量和 2 个夹爪绝对目标。
+- **微调。** 更新视觉编码器和动作专家，语言模型使用 LoRA。使用 OpenPI 的 Flow Matching 损失、80/20 全轨迹窗口与六阶段采样、轻量关节状态扰动、有效 batch size 16 和 EMA 0.99。第 2,000 步在 seed 0–4 达到 3/5 的预设早停条件，随后用相同权重扩测 seed 5–9，结果为 4/5。
+- **仿真。** 评测走原生 `env.take_action(..., action_type="qpos")`，保留逐物理步重力补偿与接触，最多执行 600 行动作。策略自主执行全程。专家采集成绩单独统计。
+- **训练对照。** 混合 ARX/Aloha LoRA 在 seed 0–4 完整成功 0/5，190 条示范加辅助损失的旧模型在 K4、K15 和 K25 下分别为 0/5、2/5、1/5。旧模型的 K 对照使用同一权重。最终方案同时调整了数据、目标函数和训练配置，[报告](docs/final_20261126/final_experiment_report.md#4-评测协议与同口径总表)列有完整条件。
+- **失败分析。** A100 复跑的 seed 3 交接完成后沿 X 轴放偏，终点偏差约 −34 mm，超过 30 mm 容差。seed 4 的右手在闭爪前撞歪方块。两处问题分别发生在交接窗口之后和之前，后续实验因此取消了交接窗口内的动态重规划对照。
 
-完整录像按执行动作采帧、10fps展示，播放时长不等于物理时间。持物/交接指标由实际接触与物理tick统计，官方成功以原生谓词为准。剩余失败：seed3终点x偏差−35.712mm，超30mm轴向容差；seed4/6抓起后右手未独立接稳。
+冻结 Aloha → ARX 的 FK/IK 映射单独开展，详见[失败分析](docs/g2_failure_root_cause_report.md)。早期 OpenPI/LIBERO 的 15/15 来自三个任务各五场的功能验证，详见[复现基线](docs/final_20261126/openpi_libero_baseline_20261106.md)。
 
-## 七阶段路线
+## 代码与复核
 
-1. 官方OpenPI+LIBERO复现：受限15场功能基线15/15，[原始验收](acceptance_report.md)。
-2. 选定Aloha-AgileX/ARX-X5与共同handover_block任务。
-3. 整理两本体图像、状态、动作、语言及轨迹划分；校验原生专家数据。
-4. 建立ARX原生归一化/增量动作接口，独立研究冻结Aloha的FK/IK映射；修复初始化重力补偿遗漏。
-5. 完成混合LoRA、clean/randomized探索、190-clean及150-clean纯Flow/EMA等训练对照。
-6. 完成原生同口径5-seed及最佳节点10-seed闭环，最终官方7/10。
-7. 归档统一指标、失败案例、代表视频和代码快照；详细配置与不利结果见最终报告。
+|目录|内容|
+|---|---|
+|[`experiments/final_clean150_ema/`](experiments/final_clean150_ema/README.md)|ARX 数据读取、训练、EMA 推理和原生评测|
+|[`experiments/transfer_events/`](experiments/transfer_events/)|固定 K15 复跑及交接事件诊断，附 [Colab 运行说明](docs/transfer_events/colab_f15.md)|
+|[`docs/final_20261126/`](docs/final_20261126/evidence_index.md)|实验报告、基线和结果索引|
+|[`research/final_20261126/`](research/final_20261126/comparison.json)|逐场结果、训练配置、数据划分与归一化统计|
+|[`media/final-arx/`](media/final-arx/README.md)|录像、末帧和文件校验清单|
 
-最终训练仅用新采150条clean，Train重算q01/q99；完整视觉/动作专家微调+语言LoRA，80/20六阶段采样、轻状态扰动、有效batch16、EMA0.99。以原生Flow目标取代早期单步clean FK/夹爪辅助损失。CuRobo专家采集与模型评测分开，专家成功不计入模型成绩。
-
-## 复核与目录
+在仓库根目录运行下列命令，可用 CPU 检查 11 月归档的 JSON/CSV、视频元信息和文件 SHA-256。
 
 ```bash
 python scripts/verify_final_archive.py
 ```
 
-该命令只在CPU读取本地JSON/CSV、文件哈希及视频元信息，不加载模型、不启动仿真或云实例。
+训练和仿真需要固定版本的 OpenPI/PACE、ARX 运行模块和资产。原训练 HDF5 与 EMA 参数另存于私有备份，PACE 基座需单独获取。推理入口支持原 Orbax checkpoint 和 Hugging Face safetensors EMA 分片，12 月 A100 复跑使用了后者。版本、路径和权重说明见[运行依赖](experiments/final_clean150_ema/README.md)。
 
-- `docs/final_20261126/`：最终报告、证据索引、历史README。
-- `research/final_20261126/`：脱敏原始结果摘要、十场receipt、数据seed映射、配置、norm_stats及历史审计。
-- `experiments/final_clean150_ema/`：最终核心训练/推理/评测代码快照及依赖说明。
-- `media/final-arx/`：三条成功/一条失败完整录像、终帧与SHA256清单。
-
-本仓库提供代码快照、实验报告、机器可读结果和代表视频，不包含模型权重、原始 H5 或运行环境。最终 EMA 已训练参数与新采 150 条 Train 数据已完成私有备份，并逐项核验大小及 SHA-256；冻结的 PACE 基座需从原来源另行获取。SCNet 项目运行文件已清理，原 Notebook 已释放。
-
-核心代码快照依赖固定版本 OpenPI/PACE、ARX 适配模块与仿真资产，详见[运行依赖说明](experiments/final_clean150_ema/README.md)。离线证据核验可直接运行上面的 CPU 命令。
-
-推理入口现支持 HF safetensors EMA 分区与原 Orbax checkpoint；HF 入口已完成本地静态接线，尚未在全新云端环境重跑全套 10-seed，既有成绩仍以原实验记录为准。
-
-## 历史研究记录
-
-保留[2026-11-06 README](docs/final_20261126/README_historical_20261106.md)、[官方功能复现](evaluation_report.md)、[冻结G2失败分析](docs/g2_failure_root_cause_report.md)与[原任务选型](robotwin_feasibility.md)。早期冻结/映射成绩与本轮微调成绩分别评价，原报告不覆盖。
-
-另按原提交归档[100 条专家数据与静态 IK 分析](research/robotwin100_course/README.md)和[梯度、标签冲突审计](research/step6/lora-mainline-20261123/k4-learning/README.md)。这些是只读历史分析，不作为当前模型控制或评测入口。
+其他分析见 [100 条专家轨迹与静态 IK](research/robotwin100_course/README.md)、[梯度与标签冲突](research/step6/lora-mainline-20261123/k4-learning/README.md)和 [G2 冻结策略实验归档](docs/g2_experiment_archive_20261106.md)。

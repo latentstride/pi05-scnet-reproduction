@@ -27,4 +27,4 @@
 
 机器可读证据位于 `research/g2/remaining-cpu-20261106-r1/`。完整远端轨迹包位于项目内 `results/g2/remaining-final-paths.zip`，24文件、120546字节，SHA `e26e322e4854f614a405205029cb5b6adca2313a3634cd9a4afbafa5b7185ae5`；本地保存四组JSON、对应源码及该远端包的逐源码回执，未将未下载的ZIP伪装成本地交付。浏览器连接在最后归档阶段中断不改变既已取回并验算的CPU结果。
 
-[修复细节](g2_remaining_cpu_repair.md)与[统一方案/预算](g2_remaining_unified_acceptance_plan.md)提供每个恢复目标变更、对照、时限和评分规则。用户已批准把本份剩余验收预算扩大到34.20元；仍未授权本轮提交、修改或取消GPU作业。
+[修复细节](g2_remaining_cpu_repair.md)与[统一方案/预算](g2_paired_evaluation_plan.md)提供每个恢复目标变更、对照、时限和评分规则。该方案将单作业预算上限记为 34.20 元，状态仍为 CPU 规划。

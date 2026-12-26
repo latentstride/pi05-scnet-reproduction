@@ -25,6 +25,10 @@ ACTION_DIM_ACTIVE = 14
 ACTION_DIM_MODEL = 32
 DEFAULT_CHUNK_K = 15
 DEFAULT_RFT_MAX_ACTIONS = 350
+DEFAULT_DPO_NN_ALIGN_RADIUS = 3
+DEFAULT_DPO_MAX_ARM12_DIFF = 0.35
+DEFAULT_DPO_COLLISION_WEIGHT = 0.5
+DEFAULT_DPO_WEIGHTING_MODE = "inv_freq_ep"
 
 
 def _atomic_save(path, obj):
@@ -580,12 +584,38 @@ def compute_critical_query_window(
     return q_start, q_end, anchor
 
 
+def _load_state_only_from_npz(path: str | Path) -> np.ndarray:
+    """Read only the 14D state vector from a query-*.npz file for fast alignment/filtering."""
+    with np.load(path) as data:
+        state = np.asarray(data["state"], dtype=np.float64)
+    require(state.shape == (ACTION_DIM_ACTIVE,) and bool(np.isfinite(state).all()), f"bad state14 in {path}")
+    return state
+
+
+def _summary_stats_float(vals: list[float]) -> dict:
+    if not vals:
+        return dict(n=0, min=None, median=None, mean=None, p90=None, max=None)
+    arr = np.asarray(vals, dtype=np.float64)
+    return dict(
+        n=int(arr.size),
+        min=round(float(np.min(arr)), 4),
+        median=round(float(np.median(arr)), 4),
+        mean=round(float(np.mean(arr)), 4),
+        p90=round(float(np.percentile(arr, 90)), 4),
+        max=round(float(np.max(arr)), 4),
+    )
+
+
 def build_dpo_window_pairs(
     *,
     m2_root: str | Path,
     m1_root: str | Path,
     subset_path: str | Path = DEFAULT_SUBSET,
     chunk_k: int = DEFAULT_CHUNK_K,
+    nn_align_radius: int = DEFAULT_DPO_NN_ALIGN_RADIUS,
+    max_arm12_diff: float | None = DEFAULT_DPO_MAX_ARM12_DIFF,
+    collision_weight: float = DEFAULT_DPO_COLLISION_WEIGHT,
+    weighting_mode: str = DEFAULT_DPO_WEIGHTING_MODE,
     output_manifest: str | Path | None = None,
 ) -> dict:
     """Build M3-B event-truncated critical-window Flow-DPO query pairs from true-success pairs only.
@@ -593,7 +623,22 @@ def build_dpo_window_pairs(
     Strictly requires:
       - seed in RL_TRAIN (zero RL_VAL / H leakage)
       - chosen.native_success == True AND rejected.native_success == False (all failure_over_failure excluded)
+
+    Round 2 cleaning & weighting (enabled by default; backward-compatible via explicit args):
+      - Local nearest-neighbor state realignment in `[max(0, q_l - r), min(len_w - 1, q_l + r)]`
+        minimizing 12D arm-joint L2 distance `||state_w - state_l||_2` (ties prefer minimal `|q_w - q_l|`).
+      - Hard arm12 state-divergence gate (`arm12_diff <= max_arm12_diff`, default `0.35 rad`).
+      - Sample weighting via `inv_freq_ep` (`1 / episode_pairs_of_chosen * class_weight`, with
+        `pre_approach_collision = collision_weight` and all other classes `1.0`), normalized to sum to 1.0.
     """
+    require(type(nn_align_radius) is int and nn_align_radius >= 0, "nn_align_radius must be non-negative int")
+    if max_arm12_diff is not None:
+        max_arm12_diff = float(max_arm12_diff)
+        require(math.isfinite(max_arm12_diff) and max_arm12_diff > 0.0, "max_arm12_diff must be positive or None")
+    collision_weight = float(collision_weight)
+    require(math.isfinite(collision_weight) and collision_weight > 0.0, "collision_weight must be positive")
+    require(weighting_mode in ("inv_freq_ep", "uniform"), f"unsupported weighting_mode: {weighting_mode}")
+
     verify_hard_subset(subset_path)
     subset = read(subset_path)
     allowed_train = set(subset["splits"]["RL_TRAIN"])
@@ -604,8 +649,9 @@ def build_dpo_window_pairs(
     m2_records = _load_jsonl(m2_root / "m2_records.jsonl")
     rec_by_id = {str(r["rollout_id"]): r for r in m2_records}
 
-    # Cache per-rollout query file lists and extracted failure events.
+    # Cache per-rollout query file lists, 14D states, and extracted failure events.
     npz_cache: dict[str, list[Path]] = {}
+    state_cache: dict[Path, np.ndarray] = {}
     event_cache: dict[str, dict] = {}
     window_cache: dict[str, tuple[int, int, dict]] = {}
 
@@ -616,6 +662,11 @@ def build_dpo_window_pairs(
             require(len(files) > 0, f"No query-*.npz for {rid} in {native_dir}")
             npz_cache[rid] = files
         return npz_cache[rid]
+
+    def get_state14(npz_path: Path) -> np.ndarray:
+        if npz_path not in state_cache:
+            state_cache[npz_path] = _load_state_only_from_npz(npz_path)
+        return state_cache[npz_path]
 
     def get_rej_window(rid: str) -> tuple[int, int, dict]:
         if rid not in window_cache:
@@ -629,19 +680,30 @@ def build_dpo_window_pairs(
             )
         return window_cache[rid]
 
+    episode_pairs_before_filter = []
     episode_pairs_used = []
     excluded_failure_over_failure = 0
+    aligned_query_pairs_before = []
     aligned_query_pairs = []
     mode_stats = defaultdict(
         lambda: dict(
+            episode_pairs_before=0,
             episode_pairs=0,
             unique_rejected=set(),
             window_starts=[],
             window_ends=[],
+            queries_before_filter=0,
             kept_queries=0,
+            filtered_out_queries=0,
             total_rejected_queries=0,
             tail_dropped_queries=0,
             prefix_dropped_queries=0,
+            orig_arm12_diffs=[],
+            realigned_arm12_diffs=[],
+            kept_arm12_diffs=[],
+            release_end_total=0,
+            release_end_kept=0,
+            release_end_kept_diffs=[],
         )
     )
 
@@ -663,7 +725,7 @@ def build_dpo_window_pairs(
 
         rej_cls = str(p["rejected"]["outcome_class"])
         st = mode_stats[rej_cls]
-        st["episode_pairs"] += 1
+        st["episode_pairs_before"] += 1
         st["unique_rejected"].add(rid)
         st["window_starts"].append(q_start)
         st["window_ends"].append(q_end)
@@ -671,72 +733,194 @@ def build_dpo_window_pairs(
         st["prefix_dropped_queries"] += q_start
         st["tail_dropped_queries"] += (len(r_files) - 1 - q_end)
 
-        n_aligned = 0
+        n_before = 0
+        n_kept = 0
+        len_w = len(c_files)
         for q_rej in range(q_start, q_end + 1):
-            q_chosen = min(q_rej, len(c_files) - 1)
-            aligned_query_pairs.append(
-                dict(
-                    seed=seed,
-                    pair_type=p["pair_type"],
-                    rejected_outcome=rej_cls,
-                    reward_margin=float(p["reward_margin"]),
-                    chosen_rollout_id=cid,
-                    rejected_rollout_id=rid,
-                    chosen_query_index=q_chosen,
-                    rejected_query_index=q_rej,
-                    chosen_npz=str(c_files[q_chosen]),
-                    rejected_npz=str(r_files[q_rej]),
-                    window=[q_start, q_end],
-                )
-            )
-            n_aligned += 1
-        st["kept_queries"] += n_aligned
+            st_rej = get_state14(r_files[q_rej])
+            q_orig = min(q_rej, len_w - 1)
+            orig_diff_vec = get_state14(c_files[q_orig]) - st_rej
+            orig_arm12 = float(np.linalg.norm(orig_diff_vec[ARM_INDICES]))
 
-        episode_pairs_used.append(
-            dict(
+            lo = max(0, q_rej - nn_align_radius)
+            hi = min(len_w - 1, q_rej + nn_align_radius)
+            best_key = None
+            best_q = q_orig
+            best_arm12 = orig_arm12
+            best_grip2 = float(np.linalg.norm(orig_diff_vec[GRIPPER_INDICES]))
+            for cand_q in range(lo, hi + 1):
+                diff_vec = get_state14(c_files[cand_q]) - st_rej
+                arm12 = float(np.linalg.norm(diff_vec[ARM_INDICES]))
+                # Deterministic tie-breaking: smallest distance -> smallest |q_w - q_l| -> smallest q_w
+                cand_key = (round(arm12, 12), abs(cand_q - q_rej), cand_q)
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_q = cand_q
+                    best_arm12 = arm12
+                    best_grip2 = float(np.linalg.norm(diff_vec[GRIPPER_INDICES]))
+
+            dist_from_end = int(q_end - q_rej)
+            is_release_end = (rej_cls == "far_x_undershoot" and dist_from_end <= 1) or (
+                rej_cls == "placement_error" and dist_from_end <= 2
+            )
+            if is_release_end:
+                st["release_end_total"] += 1
+
+            st["orig_arm12_diffs"].append(orig_arm12)
+            st["realigned_arm12_diffs"].append(best_arm12)
+            n_before += 1
+
+            q_entry = dict(
                 seed=seed,
                 pair_type=p["pair_type"],
                 rejected_outcome=rej_cls,
                 reward_margin=float(p["reward_margin"]),
                 chosen_rollout_id=cid,
                 rejected_rollout_id=rid,
-                chosen_num_queries=len(c_files),
-                rejected_num_queries=len(r_files),
+                chosen_query_index=best_q,
+                orig_chosen_query_index=q_orig,
+                rejected_query_index=q_rej,
+                align_shift=int(best_q - q_rej),
+                orig_arm12_diff=round(orig_arm12, 6),
+                arm12_diff=round(best_arm12, 6),
+                grip2_diff=round(best_grip2, 6),
+                dist_from_window_end=dist_from_end,
+                chosen_npz=str(c_files[best_q]),
+                rejected_npz=str(r_files[q_rej]),
                 window=[q_start, q_end],
-                aligned_queries=n_aligned,
-                tail_dropped_queries=len(r_files) - 1 - q_end,
-                anchor=anchor,
             )
+            aligned_query_pairs_before.append(q_entry)
+
+            keep = max_arm12_diff is None or best_arm12 <= max_arm12_diff
+            if keep:
+                aligned_query_pairs.append(q_entry)
+                st["kept_arm12_diffs"].append(best_arm12)
+                if is_release_end:
+                    st["release_end_kept"] += 1
+                    st["release_end_kept_diffs"].append(best_arm12)
+                n_kept += 1
+
+        st["queries_before_filter"] += n_before
+        st["kept_queries"] += n_kept
+        st["filtered_out_queries"] += (n_before - n_kept)
+
+        ep_rec = dict(
+            seed=seed,
+            pair_type=p["pair_type"],
+            rejected_outcome=rej_cls,
+            reward_margin=float(p["reward_margin"]),
+            chosen_rollout_id=cid,
+            rejected_rollout_id=rid,
+            chosen_num_queries=len(c_files),
+            rejected_num_queries=len(r_files),
+            window=[q_start, q_end],
+            aligned_queries_before_filter=n_before,
+            aligned_queries=n_kept,
+            filtered_out_queries=n_before - n_kept,
+            tail_dropped_queries=len(r_files) - 1 - q_end,
+            anchor=anchor,
+        )
+        episode_pairs_before_filter.append(ep_rec)
+        if n_kept > 0:
+            st["episode_pairs"] += 1
+            episode_pairs_used.append(ep_rec)
+
+    require(len(aligned_query_pairs) > 0, "All DPO aligned query pairs were filtered out by max_arm12_diff")
+
+    # Compute normalized per-query sample weights (InvFreq-Ep * class_weight).
+    ep_count_by_chosen = Counter(ep["chosen_rollout_id"] for ep in episode_pairs_used)
+    raw_weights = []
+    for q_entry in aligned_query_pairs:
+        cid = q_entry["chosen_rollout_id"]
+        cls = q_entry["rejected_outcome"]
+        if weighting_mode == "inv_freq_ep":
+            inv_freq = 1.0 / float(ep_count_by_chosen[cid])
+            cls_w = collision_weight if cls == "pre_approach_collision" else 1.0
+            rw = inv_freq * cls_w
+        else:
+            rw = 1.0
+        q_entry["raw_weight"] = round(rw, 8)
+        raw_weights.append(rw)
+
+    total_raw_weight = float(sum(raw_weights))
+    require(total_raw_weight > 0.0 and math.isfinite(total_raw_weight), "invalid DPO sample weight sum")
+    for q_entry, rw in zip(aligned_query_pairs, raw_weights):
+        q_entry["sample_weight"] = float(rw / total_raw_weight)
+
+    effective_weight_by_failure_mode: dict[str, float] = {}
+    chosen_weight_agg = defaultdict(lambda: dict(total_weight=0.0, kept_queries=0, by_mode=defaultdict(float)))
+    for q_entry in aligned_query_pairs:
+        cls = q_entry["rejected_outcome"]
+        cid = q_entry["chosen_rollout_id"]
+        w = q_entry["sample_weight"]
+        effective_weight_by_failure_mode[cls] = effective_weight_by_failure_mode.get(cls, 0.0) + w
+        chosen_weight_agg[cid]["total_weight"] += w
+        chosen_weight_agg[cid]["kept_queries"] += 1
+        chosen_weight_agg[cid]["by_mode"][cls] += w
+
+    effective_weight_by_failure_mode = {
+        k: round(v, 6) for k, v in sorted(effective_weight_by_failure_mode.items())
+    }
+    effective_weight_by_chosen_rollout = {}
+    for cid in sorted(chosen_weight_agg.keys()):
+        info = chosen_weight_agg[cid]
+        effective_weight_by_chosen_rollout[cid] = dict(
+            episode_pairs=int(ep_count_by_chosen[cid]),
+            kept_queries=int(info["kept_queries"]),
+            total_weight=round(float(info["total_weight"]), 6),
+            by_failure_mode={m: round(float(wv), 6) for m, wv in sorted(info["by_mode"].items())},
         )
 
     by_failure_mode = {}
+    release_end_retention = {}
     for cls, st in sorted(mode_stats.items()):
         tot_r = st["total_rejected_queries"]
         tail_d = st["tail_dropped_queries"]
         kept = st["kept_queries"]
         by_failure_mode[cls] = dict(
+            episode_pairs_before_filter=st["episode_pairs_before"],
             episode_pairs=st["episode_pairs"],
             unique_rejected=len(st["unique_rejected"]),
             window_start_min=min(st["window_starts"]),
             window_start_max=max(st["window_starts"]),
             window_end_min=min(st["window_ends"]),
             window_end_max=max(st["window_ends"]),
+            queries_before_filter=st["queries_before_filter"],
             kept_aligned_queries=kept,
+            filtered_out_queries=st["filtered_out_queries"],
             total_rejected_queries=tot_r,
             prefix_dropped_queries=st["prefix_dropped_queries"],
             tail_dropped_queries=tail_d,
             tail_drop_ratio=round(tail_d / tot_r, 4) if tot_r else 0.0,
             total_drop_ratio=round((tot_r - kept) / tot_r, 4) if tot_r else 0.0,
+            orig_arm12_diff=_summary_stats_float(st["orig_arm12_diffs"]),
+            realigned_arm12_diff=_summary_stats_float(st["realigned_arm12_diffs"]),
+            kept_arm12_diff=_summary_stats_float(st["kept_arm12_diffs"]),
+            effective_weight_share=effective_weight_by_failure_mode.get(cls, 0.0),
         )
+        if st["release_end_total"] > 0:
+            release_end_retention[cls] = dict(
+                kept=st["release_end_kept"],
+                total=st["release_end_total"],
+                retention_rate=round(st["release_end_kept"] / st["release_end_total"], 4),
+                kept_arm12_max=round(max(st["release_end_kept_diffs"]), 4) if st["release_end_kept_diffs"] else None,
+            )
 
-    tot_rej_q = sum(x["rejected_num_queries"] for x in episode_pairs_used)
-    tot_tail_d = sum(x["tail_dropped_queries"] for x in episode_pairs_used)
+    tot_rej_q = sum(x["rejected_num_queries"] for x in episode_pairs_before_filter)
+    tot_tail_d = sum(x["tail_dropped_queries"] for x in episode_pairs_before_filter)
     manifest = dict(
         stage="M3B_FLOW_DPO_WINDOW_PAIRS",
         subset_sha256=subset["manifest_sha256"],
         chunk_k=int(chunk_k),
+        nn_align_radius=int(nn_align_radius),
+        max_arm12_diff=max_arm12_diff,
+        collision_weight=collision_weight,
+        weighting_mode=weighting_mode,
+        episode_pairs_before_filter=len(episode_pairs_before_filter),
         episode_pairs_total=len(episode_pairs_used),
         excluded_failure_over_failure=excluded_failure_over_failure,
+        aligned_query_pairs_before_filter=len(aligned_query_pairs_before),
+        aligned_query_pairs_filtered_out=len(aligned_query_pairs_before) - len(aligned_query_pairs),
         aligned_query_pairs_total=len(aligned_query_pairs),
         total_rejected_queries=tot_rej_q,
         total_tail_dropped_queries=tot_tail_d,
@@ -744,6 +928,9 @@ def build_dpo_window_pairs(
         overall_total_drop_ratio=round((tot_rej_q - len(aligned_query_pairs)) / tot_rej_q, 4)
         if tot_rej_q
         else 0.0,
+        release_end_retention=release_end_retention,
+        effective_weight_by_failure_mode=effective_weight_by_failure_mode,
+        effective_weight_by_chosen_rollout=effective_weight_by_chosen_rollout,
         by_failure_mode=by_failure_mode,
         episode_pairs=episode_pairs_used,
         query_pairs=aligned_query_pairs,

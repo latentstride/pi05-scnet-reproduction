@@ -12,6 +12,10 @@ from pathlib import Path
 import numpy as np
 
 from experiments.closed_loop_rl.datasets import (
+    DEFAULT_DPO_COLLISION_WEIGHT,
+    DEFAULT_DPO_MAX_ARM12_DIFF,
+    DEFAULT_DPO_NN_ALIGN_RADIUS,
+    DEFAULT_DPO_WEIGHTING_MODE,
     PROMPT,
     Clean150TrainReader,
     build_dpo_window_pairs,
@@ -121,6 +125,150 @@ def flow_dpo_loss(
         diff_w=diff_w,
         diff_l=diff_l,
     )
+
+
+def balanced_flow_dpo_loss(
+    loss_pi_w,
+    loss_pi_l,
+    loss_ref_w,
+    loss_ref_l,
+    loss_sft,
+    *,
+    beta: float = 150.0,
+    active_dim_scale: float = 1.0,
+    lambda_dpo: float = 1.0,
+    lambda_pos: float = 0.5,
+    lambda_sft: float = 1.0,
+    xp=np,
+):
+    """Gradient-balanced Flow-DPO + Chosen NLL anchor + Replay SFT joint objective.
+
+    Objective:
+      L_total = (lambda_dpo / (beta * active_dim_scale)) * L_dpo(beta)
+              + lambda_pos * mean(loss_pi_w)
+              + lambda_sft * loss_sft
+
+    Dividing `L_dpo(beta)` by `beta * active_dim_scale` cancels the `beta` gradient
+    amplification around `implicit_margin ~= 0`, keeping `||grad L_dpo_scaled||` on the same
+    scale as `||grad L_sft||` regardless of `beta`. With `lambda_dpo=1.0, lambda_pos=0.5`,
+    the net effective gradient weight on `loss_pi_w` is `+1.0` vs `-0.5` on `loss_pi_l`,
+    preventing chosen likelihood collapse.
+    """
+    require(beta > 0.0 and active_dim_scale > 0.0, "beta and active_dim_scale must be > 0")
+    loss_dpo_raw, aux = flow_dpo_loss(
+        loss_pi_w,
+        loss_pi_l,
+        loss_ref_w,
+        loss_ref_l,
+        beta=beta,
+        active_dim_scale=active_dim_scale,
+        xp=xp,
+    )
+    scale_denom = xp.asarray(float(beta) * float(active_dim_scale), dtype=loss_dpo_raw.dtype)
+    loss_dpo_scaled = loss_dpo_raw / scale_denom
+    loss_pos = xp.mean(loss_pi_w)
+    total = (
+        xp.asarray(lambda_dpo, dtype=loss_dpo_raw.dtype) * loss_dpo_scaled
+        + xp.asarray(lambda_pos, dtype=loss_dpo_raw.dtype) * loss_pos
+        + xp.asarray(lambda_sft, dtype=loss_dpo_raw.dtype) * loss_sft
+    )
+    out_aux = dict(
+        aux,
+        loss_dpo_raw=loss_dpo_raw,
+        loss_dpo_scaled=loss_dpo_scaled,
+        loss_pos=loss_pos,
+        loss_sft=loss_sft,
+        loss_pi_w=xp.mean(loss_pi_w),
+        loss_pi_l=xp.mean(loss_pi_l),
+        loss_ref_w=xp.mean(loss_ref_w),
+        loss_ref_l=xp.mean(loss_ref_l),
+        diff_w_mean=xp.mean(aux["diff_w"]),
+        diff_l_mean=xp.mean(aux["diff_l"]),
+    )
+    return total, out_aux
+
+
+def compute_clip_scale(grad_norm: float, grad_clip: float) -> float:
+    """Return effective global-norm gradient clip multiplier in (0, 1]."""
+    gn = float(grad_norm)
+    gc = float(grad_clip)
+    require(math.isfinite(gn) and gn >= 0.0, f"bad grad_norm: {grad_norm}")
+    require(math.isfinite(gc) and gc > 0.0, f"bad grad_clip: {grad_clip}")
+    if gn <= gc or gn == 0.0:
+        return 1.0
+    return float(gc / gn)
+
+
+def build_dpo_log_record(
+    *,
+    step: int,
+    totals: list[float],
+    dpo_raws: list[float],
+    dpo_scaleds: list[float],
+    pos_losses: list[float],
+    sfts: list[float],
+    pi_ws: list[float],
+    pi_ls: list[float],
+    ref_ws: list[float],
+    ref_ls: list[float],
+    diff_ws: list[float],
+    diff_ls: list[float],
+    accs: list[float],
+    margins: list[float],
+    logits: list[float],
+    grad_norm: float,
+    grad_clip: float,
+    update_norm: float,
+    learning_rate: float,
+    vram_in_use_gb: float,
+    peak_vram_gb: float,
+    elapsed_s: float,
+    est_cu: float,
+    comp_diag: dict | None = None,
+) -> dict:
+    """Assemble standardized Round 2 M3-B diagnostic record for train_log.jsonl."""
+    m_arr = np.asarray(margins, dtype=np.float64)
+    l_arr = np.asarray(logits, dtype=np.float64)
+    clip_scale = compute_clip_scale(grad_norm, grad_clip)
+    dpo_raw_mean = float(np.mean(dpo_raws))
+    record = dict(
+        mode="M3B_FLOW_DPO_LORA",
+        step=int(step),
+        loss_total=round(float(np.mean(totals)), 6),
+        loss_dpo=round(dpo_raw_mean, 6),
+        loss_dpo_raw=round(dpo_raw_mean, 6),
+        loss_dpo_scaled=round(float(np.mean(dpo_scaleds)), 6),
+        loss_pos=round(float(np.mean(pos_losses)), 6),
+        loss_sft=round(float(np.mean(sfts)), 6),
+        loss_pi_w=round(float(np.mean(pi_ws)), 6),
+        loss_pi_l=round(float(np.mean(pi_ls)), 6),
+        loss_ref_w=round(float(np.mean(ref_ws)), 6),
+        loss_ref_l=round(float(np.mean(ref_ls)), 6),
+        diff_w_mean=round(float(np.mean(diff_ws)), 6),
+        diff_l_mean=round(float(np.mean(diff_ls)), 6),
+        dpo_acc=round(float(np.mean(accs)), 4),
+        implicit_margin_mean=round(float(np.mean(m_arr)), 6),
+        implicit_margin_p90=round(float(np.percentile(m_arr, 90)), 6),
+        scaled_logit_mean=round(float(np.mean(l_arr)), 4),
+        scaled_logit_p90=round(float(np.percentile(l_arr, 90)), 4),
+        grad_norm=round(float(grad_norm), 6),
+        clip_scale=round(clip_scale, 6),
+        update_norm=round(float(update_norm), 6),
+        learning_rate=float(learning_rate),
+        vram_in_use_gb=float(vram_in_use_gb),
+        peak_vram_gb=float(peak_vram_gb),
+        elapsed_s=round(float(elapsed_s), 2),
+        est_cu=round(float(est_cu), 4),
+    )
+    if comp_diag is not None:
+        record.update(
+            grad_norm_dpo=round(float(comp_diag["grad_norm_dpo"]), 6),
+            grad_norm_pos=round(float(comp_diag["grad_norm_pos"]), 6),
+            grad_norm_sft=round(float(comp_diag["grad_norm_sft"]), 6),
+            grad_cosine_dpo_sft=round(float(comp_diag["grad_cosine_dpo_sft"]), 6),
+            grad_cosine_dpo_pos=round(float(comp_diag["grad_cosine_dpo_pos"]), 6),
+        )
+    return record
 
 
 def _unflatten_slash_dict(flat_dict: dict[str, object]) -> dict:
@@ -535,8 +683,14 @@ def run_dpo_training(
     rank: int = DEFAULT_LORA_RANK,
     alpha: float = DEFAULT_LORA_ALPHA,
     beta: float = 150.0,
+    lambda_dpo: float = 1.0,
+    lambda_pos: float = 0.5,
     lambda_sft: float = 1.0,
     active_dim_scale: float = 1.0,
+    nn_align_radius: int = DEFAULT_DPO_NN_ALIGN_RADIUS,
+    max_arm12_diff: float | None = DEFAULT_DPO_MAX_ARM12_DIFF,
+    collision_weight: float = DEFAULT_DPO_COLLISION_WEIGHT,
+    weighting_mode: str = DEFAULT_DPO_WEIGHTING_MODE,
     total_steps: int = 200,
     warmup_steps: int = 20,
     peak_lr: float = 1e-5,
@@ -555,7 +709,7 @@ def run_dpo_training(
     cu_rate_per_hr: float = 13.1,
     on_checkpoint=None,
 ) -> dict:
-    """Execute M3-B (Key-Window Flow-DPO-LoRA) starting fresh from EMA2000 with zero-copy pi_ref."""
+    """Execute M3-B (Gradient-Balanced Key-Window Flow-DPO-LoRA) fresh from EMA2000 with zero-copy pi_ref."""
     import jax
     import jax.numpy as jnp
     import optax
@@ -587,16 +741,35 @@ def run_dpo_training(
         m2_root=m2_root,
         m1_root=m1_root,
         subset_path=subset_path,
+        nn_align_radius=nn_align_radius,
+        max_arm12_diff=max_arm12_diff,
+        collision_weight=collision_weight,
+        weighting_mode=weighting_mode,
         output_manifest=out_dir / "dpo_window_manifest.json",
     )
     verify_no_val_or_holdout_leakage([p["seed"] for p in dpo_manifest["episode_pairs"]], subset_path=subset_path)
     q_pairs = dpo_manifest["query_pairs"]
     require(len(q_pairs) > 0, "empty DPO aligned query pairs")
 
+    raw_probs = np.asarray([float(q["sample_weight"]) for q in q_pairs], dtype=np.float64)
+    require(
+        bool(np.isfinite(raw_probs).all()) and bool(np.all(raw_probs > 0.0)) and float(raw_probs.sum()) > 0.0,
+        "invalid DPO sample_weight distribution",
+    )
+    pair_probs = raw_probs / float(raw_probs.sum())
+
     # Preload unique npz files referenced by aligned key-window pairs into host RAM.
     unique_paths = sorted({p["chosen_npz"] for p in q_pairs} | {p["rejected_npz"] for p in q_pairs})
     npz_cache = {path: load_query_npz(path, prompt=runtime_prompt) for path in unique_paths}
     pool_preload_s = round(time.monotonic() - t_pool_start, 2)
+    print(
+        f"[M3B DATA READY] pairs={dpo_manifest['episode_pairs_total']}/{dpo_manifest['episode_pairs_before_filter']} | "
+        f"queries={dpo_manifest['aligned_query_pairs_total']}/{dpo_manifest['aligned_query_pairs_before_filter']} | "
+        f"nn_r={nn_align_radius} max_arm12={max_arm12_diff} col_w={collision_weight} | "
+        f"weights={json.dumps(dpo_manifest['effective_weight_by_failure_mode'])} | "
+        f"preload_s={pool_preload_s}",
+        flush=True,
+    )
 
     graph = ctx["graph"]
     params_treedef = ctx["params_treedef"]
@@ -615,6 +788,10 @@ def run_dpo_training(
     tx = optax.chain(optax.clip_by_global_norm(grad_clip), optax.adamw(1.0, weight_decay=weight_decay))
     opt_state = tx.init(trainable)
 
+    def _tree_dot(t1, t2):
+        dots = jax.tree.map(lambda x, y: jnp.sum(x.astype(jnp.float32) * y.astype(jnp.float32)), t1, t2)
+        return sum(jax.tree_util.tree_leaves(dots), jnp.asarray(0.0, dtype=jnp.float32))
+
     @jax.jit
     def grad_step(adp, f_ema, f_ref_state, f_base, key_dpo, key_sft, obs_w, tgt_w, obs_l, tgt_l, obs_r, tgt_r):
         # Zero-copy immutable reference forward under shared `(time, noise)` key_dpo & train=False.
@@ -627,25 +804,85 @@ def run_dpo_training(
             merged_flat = apply_lora_to_flat_weights(f_ema, a, config=adapter_cfg, xp=jnp)
             ema_state = _merge_ema_state(jax, params_treedef, params_leaf_keys, merged_flat)
             pi = nnx.merge(graph, ema_state, f_base)
-            # DPO comparison uses train=False + identical key_dpo so step-0 diff == 0.0 identically.
+            # DPO comparison & chosen NLL anchor reuse train=False + identical key_dpo (zero extra forward).
             pi.eval()
             pi_w = jnp.mean(pi.compute_loss(key_dpo, obs_w, tgt_w, train=False), axis=-1)
             pi_l = jnp.mean(pi.compute_loss(key_dpo, obs_l, tgt_l, train=False), axis=-1)
-            l_dpo, aux = flow_dpo_loss(
+            pi.train()
+            l_sft = jnp.mean(pi.compute_loss(key_sft, obs_r, tgt_r, train=True))
+            total, aux = balanced_flow_dpo_loss(
                 pi_w,
                 pi_l,
                 ref_w,
                 ref_l,
+                l_sft,
                 beta=beta,
                 active_dim_scale=active_dim_scale,
+                lambda_dpo=lambda_dpo,
+                lambda_pos=lambda_pos,
+                lambda_sft=lambda_sft,
                 xp=jnp,
             )
-            pi.train()
-            l_sft = jnp.mean(pi.compute_loss(key_sft, obs_r, tgt_r, train=True))
-            total = l_dpo + jnp.asarray(lambda_sft, dtype=l_dpo.dtype) * l_sft
-            return total, (l_dpo, l_sft, aux["dpo_acc"], aux["implicit_margin"], aux["scaled_logit"])
+            return total, (
+                aux["loss_dpo_raw"],
+                aux["loss_dpo_scaled"],
+                aux["loss_pos"],
+                aux["loss_sft"],
+                aux["loss_pi_w"],
+                aux["loss_pi_l"],
+                aux["loss_ref_w"],
+                aux["loss_ref_l"],
+                aux["diff_w_mean"],
+                aux["diff_l_mean"],
+                aux["dpo_acc"],
+                aux["implicit_margin"],
+                aux["scaled_logit"],
+            )
 
         return jax.value_and_grad(loss_fn, has_aux=True)(adp)
+
+    @jax.jit
+    def component_grad_diag(adp, f_ema, f_ref_state, f_base, key_dpo, key_sft, obs_w, tgt_w, obs_l, tgt_l, obs_r, tgt_r):
+        """Compute scaled component gradient norms & pairwise cosines on a single microbatch."""
+        pi_ref = nnx.merge(graph, f_ref_state, f_base)
+        pi_ref.eval()
+        ref_w = jax.lax.stop_gradient(jnp.mean(pi_ref.compute_loss(key_dpo, obs_w, tgt_w, train=False), axis=-1))
+        ref_l = jax.lax.stop_gradient(jnp.mean(pi_ref.compute_loss(key_dpo, obs_l, tgt_l, train=False), axis=-1))
+        scale_denom = float(beta) * float(active_dim_scale)
+
+        def dpo_only(a):
+            merged_flat = apply_lora_to_flat_weights(f_ema, a, config=adapter_cfg, xp=jnp)
+            pi = nnx.merge(graph, _merge_ema_state(jax, params_treedef, params_leaf_keys, merged_flat), f_base)
+            pi.eval()
+            pi_w = jnp.mean(pi.compute_loss(key_dpo, obs_w, tgt_w, train=False), axis=-1)
+            pi_l = jnp.mean(pi.compute_loss(key_dpo, obs_l, tgt_l, train=False), axis=-1)
+            l_raw, _ = flow_dpo_loss(pi_w, pi_l, ref_w, ref_l, beta=beta, active_dim_scale=active_dim_scale, xp=jnp)
+            return jnp.asarray(lambda_dpo / scale_denom, dtype=l_raw.dtype) * l_raw
+
+        def pos_only(a):
+            merged_flat = apply_lora_to_flat_weights(f_ema, a, config=adapter_cfg, xp=jnp)
+            pi = nnx.merge(graph, _merge_ema_state(jax, params_treedef, params_leaf_keys, merged_flat), f_base)
+            pi.eval()
+            pi_w = jnp.mean(pi.compute_loss(key_dpo, obs_w, tgt_w, train=False), axis=-1)
+            return jnp.asarray(lambda_pos, dtype=pi_w.dtype) * jnp.mean(pi_w)
+
+        def sft_only(a):
+            merged_flat = apply_lora_to_flat_weights(f_ema, a, config=adapter_cfg, xp=jnp)
+            pi = nnx.merge(graph, _merge_ema_state(jax, params_treedef, params_leaf_keys, merged_flat), f_base)
+            pi.train()
+            l_sft = jnp.mean(pi.compute_loss(key_sft, obs_r, tgt_r, train=True))
+            return jnp.asarray(lambda_sft, dtype=l_sft.dtype) * l_sft
+
+        g_dpo = jax.grad(dpo_only)(adp)
+        g_pos = jax.grad(pos_only)(adp)
+        g_sft = jax.grad(sft_only)(adp)
+        gn_dpo = optax.global_norm(g_dpo)
+        gn_pos = optax.global_norm(g_pos)
+        gn_sft = optax.global_norm(g_sft)
+        eps = jnp.asarray(1e-12, dtype=jnp.float32)
+        cos_dpo_sft = _tree_dot(g_dpo, g_sft) / (gn_dpo * gn_sft + eps)
+        cos_dpo_pos = _tree_dot(g_dpo, g_pos) / (gn_dpo * gn_pos + eps)
+        return jnp.array([gn_dpo, gn_pos, gn_sft, cos_dpo_sft, cos_dpo_pos], dtype=jnp.float32)
 
     @jax.jit
     def accum_add(a, b):
@@ -673,12 +910,21 @@ def run_dpo_training(
             replay_ds.prompt == runtime_prompt,
             f"clean150 H5 prompt mismatch: {replay_ds.prompt!r} != {runtime_prompt!r}",
         )
+        print(
+            f"[CLEAN150 VERIFIED] episodes={replay_ds.num_episodes} windows={replay_ds.num_windows} "
+            f"leakage_check=PASS",
+            flush=True,
+        )
         for step in range(1, total_steps + 1):
             grad_sum = None
-            totals, dpos, sfts, accs, margins, logits = [], [], [], [], [], []
+            totals, dpo_raws, dpo_scaleds, pos_losses, sfts = [], [], [], [], []
+            pi_ws, pi_ls, ref_ws, ref_ls, diff_ws, diff_ls = [], [], [], [], [], []
+            accs, margins, logits = [], [], []
+            last_micro_inputs = None
+
             for micro in range(grad_accum):
                 idx = (step - 1) * grad_accum + micro + 1
-                pair_idxs = rng.integers(0, len(q_pairs), size=micro_pairs)
+                pair_idxs = rng.choice(len(q_pairs), size=micro_pairs, replace=True, p=pair_probs)
                 chosen_batch = [npz_cache[q_pairs[int(i)]["chosen_npz"]] for i in pair_idxs]
                 rejected_batch = [npz_cache[q_pairs[int(i)]["rejected_npz"]] for i in pair_idxs]
                 replay_batch = perturb_state_samples(
@@ -706,13 +952,56 @@ def run_dpo_training(
                     tgt_r,
                 )
                 grad_sum = g if grad_sum is None else accum_add(grad_sum, g)
-                l_dpo, l_sft, dpo_acc, im_vec, lg_vec = aux_vals
+                (
+                    l_dpo_raw,
+                    l_dpo_scaled,
+                    l_pos,
+                    l_sft,
+                    l_pi_w,
+                    l_pi_l,
+                    l_ref_w,
+                    l_ref_l,
+                    dw_m,
+                    dl_m,
+                    dpo_acc,
+                    im_vec,
+                    lg_vec,
+                ) = aux_vals
                 totals.append(float(tot_val))
-                dpos.append(float(l_dpo))
+                dpo_raws.append(float(l_dpo_raw))
+                dpo_scaleds.append(float(l_dpo_scaled))
+                pos_losses.append(float(l_pos))
                 sfts.append(float(l_sft))
+                pi_ws.append(float(l_pi_w))
+                pi_ls.append(float(l_pi_l))
+                ref_ws.append(float(l_ref_w))
+                ref_ls.append(float(l_ref_l))
+                diff_ws.append(float(dw_m))
+                diff_ls.append(float(dl_m))
                 accs.append(float(dpo_acc))
                 margins.extend(np.asarray(im_vec).ravel().tolist())
                 logits.extend(np.asarray(lg_vec).ravel().tolist())
+                last_micro_inputs = (key_dpo, key_sft, obs_w, tgt_w, obs_l, tgt_l, obs_r, tgt_r)
+
+            comp_diag = None
+            is_diag_step = (step == 1) or (step % log_every == 0) or (step == total_steps)
+            if is_diag_step and last_micro_inputs is not None:
+                diag_arr = np.asarray(
+                    component_grad_diag(
+                        trainable,
+                        frozen_ema_bf16,
+                        ref_ema_state,
+                        frozen_base,
+                        *last_micro_inputs,
+                    )
+                )
+                comp_diag = dict(
+                    grad_norm_dpo=float(diag_arr[0]),
+                    grad_norm_pos=float(diag_arr[1]),
+                    grad_norm_sft=float(diag_arr[2]),
+                    grad_cosine_dpo_sft=float(diag_arr[3]),
+                    grad_cosine_dpo_pos=float(diag_arr[4]),
+                )
 
             lr_val = warmup_cosine_lr(
                 step,
@@ -731,31 +1020,36 @@ def run_dpo_training(
                 jit_step1_s = round(elapsed_s, 2)
             est_cu = (elapsed_s / 3600.0) * cu_rate_per_hr
             vram = _device_vram_gb(jax)
-            m_arr = np.asarray(margins, dtype=np.float64)
-            l_arr = np.asarray(logits, dtype=np.float64)
-            record = dict(
-                mode="M3B_FLOW_DPO_LORA",
+            record = build_dpo_log_record(
                 step=step,
-                loss_total=round(float(np.mean(totals)), 6),
-                loss_dpo=round(float(np.mean(dpos)), 6),
-                loss_sft=round(float(np.mean(sfts)), 6),
-                dpo_acc=round(float(np.mean(accs)), 4),
-                implicit_margin_mean=round(float(np.mean(m_arr)), 6),
-                implicit_margin_p90=round(float(np.percentile(m_arr, 90)), 6),
-                scaled_logit_mean=round(float(np.mean(l_arr)), 4),
-                scaled_logit_p90=round(float(np.percentile(l_arr, 90)), 4),
-                grad_norm=round(float(norms_np[0]), 6),
-                update_norm=round(float(norms_np[1]), 6),
+                totals=totals,
+                dpo_raws=dpo_raws,
+                dpo_scaleds=dpo_scaleds,
+                pos_losses=pos_losses,
+                sfts=sfts,
+                pi_ws=pi_ws,
+                pi_ls=pi_ls,
+                ref_ws=ref_ws,
+                ref_ls=ref_ls,
+                diff_ws=diff_ws,
+                diff_ls=diff_ls,
+                accs=accs,
+                margins=margins,
+                logits=logits,
+                grad_norm=float(norms_np[0]),
+                grad_clip=grad_clip,
+                update_norm=float(norms_np[1]),
                 learning_rate=lr_val,
                 vram_in_use_gb=vram["vram_in_use_gb"],
                 peak_vram_gb=vram["peak_vram_gb"],
-                elapsed_s=round(elapsed_s, 2),
-                est_cu=round(est_cu, 4),
+                elapsed_s=elapsed_s,
+                est_cu=est_cu,
+                comp_diag=comp_diag,
             )
             last_record = record
             with log_path.open("a") as f:
                 f.write(json.dumps(record) + "\n")
-            if step == 1 or step % log_every == 0 or step == total_steps:
+            if is_diag_step:
                 print(json.dumps(record), flush=True)
 
             if step in checkpoint_steps:
@@ -799,8 +1093,14 @@ def run_dpo_training(
         metadata=dict(
             mode="M3B_FLOW_DPO_LORA",
             beta=beta,
+            lambda_dpo=lambda_dpo,
+            lambda_pos=lambda_pos,
             lambda_sft=lambda_sft,
             active_dim_scale=active_dim_scale,
+            nn_align_radius=nn_align_radius,
+            max_arm12_diff=max_arm12_diff,
+            collision_weight=collision_weight,
+            weighting_mode=weighting_mode,
             final_step=last_record["step"],
             stop_reason=stop_reason,
             delta_norms=compute_adapter_delta_norms(ema_fp32_flat, final_adapter),
@@ -811,12 +1111,22 @@ def run_dpo_training(
         stage="M3B_FLOW_DPO_LORA",
         stop_reason=stop_reason,
         beta=beta,
+        lambda_dpo=lambda_dpo,
+        lambda_pos=lambda_pos,
         lambda_sft=lambda_sft,
         active_dim_scale=active_dim_scale,
+        nn_align_radius=nn_align_radius,
+        max_arm12_diff=max_arm12_diff,
+        collision_weight=collision_weight,
+        weighting_mode=weighting_mode,
         final_record=last_record,
         param_counts=ctx["param_counts"],
+        dpo_episode_pairs_before_filter=dpo_manifest["episode_pairs_before_filter"],
         dpo_episode_pairs=dpo_manifest["episode_pairs_total"],
+        dpo_aligned_query_pairs_before_filter=dpo_manifest["aligned_query_pairs_before_filter"],
         dpo_aligned_query_pairs=dpo_manifest["aligned_query_pairs_total"],
+        dpo_effective_weight_by_failure_mode=dpo_manifest["effective_weight_by_failure_mode"],
+        dpo_release_end_retention=dpo_manifest["release_end_retention"],
         dpo_manifest_sha256=dpo_manifest["manifest_sha256"],
         saved_checkpoints=saved_ckpts,
         checkpoint_delta_norms=checkpoint_delta_norms,
@@ -856,12 +1166,19 @@ def main(argv=None):
     parser.add_argument("--peak-lr", type=float, default=1e-5)
     parser.add_argument("--end-lr", type=float, default=1e-6)
     parser.add_argument("--beta", type=float, default=150.0)
+    parser.add_argument("--lambda-dpo", type=float, default=1.0)
+    parser.add_argument("--lambda-pos", type=float, default=0.5)
     parser.add_argument("--lambda-sft", type=float, default=1.0)
     parser.add_argument("--active-dim-scale", type=float, default=1.0)
+    parser.add_argument("--nn-align-radius", type=int, default=DEFAULT_DPO_NN_ALIGN_RADIUS)
+    parser.add_argument("--max-arm12-diff", type=float, default=DEFAULT_DPO_MAX_ARM12_DIFF)
+    parser.add_argument("--collision-weight", type=float, default=DEFAULT_DPO_COLLISION_WEIGHT)
     parser.add_argument("--max-minutes", type=float, default=None)
     parser.add_argument("--max-cu", type=float, default=None)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
+
+    max_arm12_diff = None if (args.max_arm12_diff is not None and args.max_arm12_diff < 0.0) else args.max_arm12_diff
 
     if args.mode == "rft":
         res = run_rft_training(
@@ -898,8 +1215,13 @@ def main(argv=None):
             rank=args.rank,
             alpha=args.alpha,
             beta=args.beta,
+            lambda_dpo=args.lambda_dpo,
+            lambda_pos=args.lambda_pos,
             lambda_sft=args.lambda_sft,
             active_dim_scale=args.active_dim_scale,
+            nn_align_radius=args.nn_align_radius,
+            max_arm12_diff=max_arm12_diff,
+            collision_weight=args.collision_weight,
             total_steps=args.steps or 200,
             warmup_steps=args.warmup_steps,
             peak_lr=args.peak_lr,

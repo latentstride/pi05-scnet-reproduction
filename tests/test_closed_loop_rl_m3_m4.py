@@ -45,6 +45,9 @@ from experiments.closed_loop_rl.m4_eval import (
     run_m4,
 )
 from experiments.closed_loop_rl.train_m3 import (
+    balanced_flow_dpo_loss,
+    build_dpo_log_record,
+    compute_clip_scale,
     flow_dpo_loss,
     verify_no_val_or_holdout_leakage,
     warmup_cosine_lr,
@@ -616,3 +619,421 @@ def test_fixed_prompt_and_adapter_delta_norms():
     moved = compute_adapter_delta_norms(ema, adp)
     assert moved["lora_delta_l2"] > 0.0 and moved["action_io_delta_l2"] > 0.0
     assert moved["total_delta_l2"] > max(moved["lora_delta_l2"], moved["action_io_delta_l2"])
+
+
+def test_round2_nn_alignment_tiebreak_filtering_and_inv_freq_ep_synthetic(tmp_path: Path):
+    """Verify local NN alignment, deterministic |q_w - q_l| tie-break, arm12 gate, and InvFreq-Ep weighting."""
+    subset = read(DEFAULT_SUBSET)
+    s_train = subset["splits"]["RL_TRAIN"][0]
+    m1_root = tmp_path / "m1"
+    m2_root = tmp_path / "m2"
+    rgb = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    def make_ep(root: Path, rid: str, seed: int, states: list[np.ndarray], *, mode: str):
+        native = root / "episodes" / rid / "native" / f"seed-{seed}"
+        preds = native / "predictions"
+        preds.mkdir(parents=True)
+        for q, st in enumerate(states):
+            np.savez(
+                preds / f"query-{q:03d}.npz",
+                state=st.astype(np.float32),
+                actions=np.zeros((50, 14), dtype=np.float32),
+                head_camera=rgb,
+                left_camera=rgb,
+                right_camera=rgb,
+            )
+        frames, complete, setup = _synth_episode(mode, seed=seed)
+        (native / "complete.json").write_text(json.dumps(complete))
+        (native / "setup.json").write_text(json.dumps(setup))
+        (native / "physics.jsonl").write_text("\n".join(json.dumps(fr) for fr in frames) + "\n")
+
+    # Chosen trajectory shifted by -1 at q=6..8, exact tie at q=9 (q=8 & q=9 equidistant), huge outlier at q_rej=9
+    c_states = [np.full(14, 0.1 * q, dtype=np.float32) for q in range(20)]
+    # Rejected collision window is [6, 9] (col_act=146 -> q_col=9)
+    r_col_states = [np.zeros(14, dtype=np.float32) for _ in range(40)]
+    r_col_states[6] = c_states[5].copy()  # exact match at q_w=5 (shift -1)
+    r_col_states[7] = c_states[6].copy()  # exact match at q_w=6 (shift -1)
+    # Tie test: make c_states[7] and c_states[9] equidistant from r_col_states[8] -> |q_w - 8| both 1, prefer q=7;
+    # better: test tie between shift 0 (q=8) and shift -1 (q=7)
+    c_states[7] = np.full(14, 0.70, dtype=np.float32)
+    c_states[8] = np.full(14, 0.70, dtype=np.float32)
+    r_col_states[8] = np.full(14, 0.70, dtype=np.float32)  # tie between q=7 and q=8 -> must pick q=8 (|dq|=0)
+    r_col_states[9] = np.full(14, 5.0, dtype=np.float32)  # huge arm12 diff > 0.35 -> must be filtered out
+
+    # Second rejected trajectory (grasp_failure window [0, 4]) shares SAME chosen_rollout_id -> ep_count=2
+    r_grp_states = [c_states[min(q, len(c_states) - 1)].copy() for q in range(40)]
+
+    make_ep(m2_root, f"m2-seed-{s_train}-r03-ps303", s_train, c_states, mode="clean_success")
+    make_ep(m1_root, f"m1-seed-{s_train}", s_train, r_col_states, mode="pre_approach_collision")
+    make_ep(m2_root, f"m2-seed-{s_train}-r04-ps404", s_train, r_grp_states, mode="grasp_failure")
+
+    m2_recs = [
+        dict(
+            seed=s_train,
+            rollout_id=f"m2-seed-{s_train}-r03-ps303",
+            native_success=True,
+            outcome_class="clean_success",
+            actions=280,
+            total_reward=9.8,
+            milestones={},
+        ),
+        dict(
+            seed=s_train,
+            rollout_id=f"m1-seed-{s_train}",
+            native_success=False,
+            outcome_class="pre_approach_collision",
+            pre_approach_collision_action=146,
+            transferred_to_right=False,
+            actions=600,
+            total_reward=0.5,
+            milestones={},
+        ),
+        dict(
+            seed=s_train,
+            rollout_id=f"m2-seed-{s_train}-r04-ps404",
+            native_success=False,
+            outcome_class="grasp_failure",
+            transferred_to_right=False,
+            actions=600,
+            total_reward=0.0,
+            milestones={},
+        ),
+    ]
+    (m2_root / "m2_records.jsonl").write_text("\n".join(json.dumps(r) for r in m2_recs) + "\n")
+    pairs = [
+        dict(
+            seed=s_train,
+            reward_margin=9.3,
+            pair_type="success_over_pre_approach_collision",
+            chosen=dict(rollout_id=f"m2-seed-{s_train}-r03-ps303", native_success=True, outcome_class="clean_success"),
+            rejected=dict(rollout_id=f"m1-seed-{s_train}", native_success=False, outcome_class="pre_approach_collision"),
+        ),
+        dict(
+            seed=s_train,
+            reward_margin=9.8,
+            pair_type="success_over_grasp_failure",
+            chosen=dict(rollout_id=f"m2-seed-{s_train}-r03-ps303", native_success=True, outcome_class="clean_success"),
+            rejected=dict(rollout_id=f"m2-seed-{s_train}-r04-ps404", native_success=False, outcome_class="grasp_failure"),
+        ),
+    ]
+    (m2_root / "preference_pairs.jsonl").write_text("\n".join(json.dumps(p) for p in pairs) + "\n")
+
+    man = build_dpo_window_pairs(
+        m2_root=m2_root,
+        m1_root=m1_root,
+        nn_align_radius=3,
+        max_arm12_diff=0.35,
+        collision_weight=0.5,
+        weighting_mode="inv_freq_ep",
+    )
+    assert man["episode_pairs_total"] == 2
+    col_qs = [q for q in man["query_pairs"] if q["rejected_outcome"] == "pre_approach_collision"]
+    # q_rej=9 filtered out; q_rej=6->5, q_rej=7->6, q_rej=8->8 (deterministic tie-break |dq|=0)
+    assert [(q["rejected_query_index"], q["chosen_query_index"]) for q in col_qs] == [(6, 5), (7, 6), (8, 8)]
+    assert sum(q["sample_weight"] for q in man["query_pairs"]) == pytest.approx(1.0, abs=1e-9)
+    # 3 collision queries * (0.5 * 0.5) = 0.75 vs 5 grasp queries * (0.5 * 1.0) = 2.5 -> col share = 0.75 / 3.25
+    grp_qs = [q for q in man["query_pairs"] if q["rejected_outcome"] == "grasp_failure"]
+    expected_col_share = (len(col_qs) * 0.5) / (len(col_qs) * 0.5 + len(grp_qs) * 1.0)
+    assert man["effective_weight_by_failure_mode"]["pre_approach_collision"] == pytest.approx(
+        expected_col_share, abs=1e-5
+    )
+
+
+def test_round2_real_rl_train_deterministic_realignment_and_weighting():
+    """Offline read-only verification on local RL_TRAIN (m1_baseline_01 + m2_rollout_01_stage2a)."""
+    drive_clrl = Path(
+        "/Users/chenpengfei/Library/CloudStorage/GoogleDrive-pengfei.chen.work@gmail.com/"
+        "我的云端硬盘/跨本体项目优化/closed_loop_rl"
+    )
+    m1_root = drive_clrl / "m1_baseline_01"
+    m2_root = drive_clrl / "m2_rollout_01_stage2a"
+    if not (m1_root.is_dir() and (m2_root / "preference_pairs.jsonl").is_file()):
+        pytest.skip("Local RL_TRAIN Drive archive not mounted")
+
+    man1 = build_dpo_window_pairs(
+        m2_root=m2_root,
+        m1_root=m1_root,
+        nn_align_radius=3,
+        max_arm12_diff=0.35,
+        collision_weight=0.5,
+        weighting_mode="inv_freq_ep",
+    )
+    man2 = build_dpo_window_pairs(
+        m2_root=m2_root,
+        m1_root=m1_root,
+        nn_align_radius=3,
+        max_arm12_diff=0.35,
+        collision_weight=0.5,
+        weighting_mode="inv_freq_ep",
+    )
+    assert man1["manifest_sha256"] == man2["manifest_sha256"]
+    assert man1["aligned_query_pairs_before_filter"] == 159
+    assert man1["aligned_query_pairs_total"] == 136
+    assert man1["aligned_query_pairs_filtered_out"] == 23
+    assert man1["episode_pairs_total"] == 32
+    assert man1["excluded_failure_over_failure"] == 20
+    assert sum(q["sample_weight"] for q in man1["query_pairs"]) == pytest.approx(1.0, abs=1e-9)
+
+    # Release-end zero false-drop checks
+    assert man1["release_end_retention"]["far_x_undershoot"]["kept"] == 10
+    assert man1["release_end_retention"]["far_x_undershoot"]["total"] == 10
+    assert man1["release_end_retention"]["placement_error"]["kept"] == 12
+    assert man1["release_end_retention"]["placement_error"]["total"] == 12
+
+    # Effective weight share checks: collision ~= 13.88%, 3x r03 in collision ~= 9.91%
+    assert man1["effective_weight_by_failure_mode"]["pre_approach_collision"] == pytest.approx(0.1388, abs=5e-4)
+    r03_col_ids = (
+        "m2-seed-2026122658-r03-ps303",
+        "m2-seed-2026123317-r03-ps303",
+        "m2-seed-2026124143-r03-ps303",
+    )
+    r03_in_col = sum(
+        man1["effective_weight_by_chosen_rollout"][cid]["by_failure_mode"].get("pre_approach_collision", 0.0)
+        for cid in r03_col_ids
+    )
+    assert r03_in_col == pytest.approx(0.0991, abs=5e-4)
+
+
+def test_round2_gradient_balance_beta_invariance_and_chosen_anchor():
+    """Verify (1/beta)*L_dpo gradient norm is invariant across beta=15 vs beta=150 at m=0,
+    and lambda_pos=0.5 prevents chosen likelihood collapse (net chosen pull = 2x rejected push)."""
+    rng = np.random.default_rng(77)
+    x = rng.normal(0.0, 1.0, size=(8, 4)).astype(np.float64)
+    y_w = rng.normal(0.4, 0.2, size=(8, 4)).astype(np.float64)
+    y_l = rng.normal(-0.4, 0.2, size=(8, 4)).astype(np.float64)
+    y_r = rng.normal(0.0, 0.3, size=(8, 4)).astype(np.float64)
+
+    w_ref = rng.normal(0.0, 0.2, size=(4, 4)).astype(np.float64)
+
+    def mse(W, target):
+        return np.mean((x @ W - target) ** 2, axis=-1)
+
+    ref_w = mse(w_ref, y_w)
+    ref_l = mse(w_ref, y_l)
+
+    def fd_grad_mat(fn, W, eps=1e-6):
+        g = np.zeros_like(W)
+        for i in range(W.shape[0]):
+            for j in range(W.shape[1]):
+                orig = W[i, j]
+                W[i, j] = orig + eps
+                lp = fn(W)
+                W[i, j] = orig - eps
+                lm = fn(W)
+                W[i, j] = orig
+                g[i, j] = (lp - lm) / (2.0 * eps)
+        return g
+
+    # 1. Beta invariance at m=0: ||grad[(1/beta)*L_dpo(beta)]|| must match for beta=15 and beta=150
+    def dpo_scaled_only(beta_val):
+        def _fn(W):
+            tot, _ = balanced_flow_dpo_loss(
+                mse(W, y_w),
+                mse(W, y_l),
+                ref_w,
+                ref_l,
+                np.mean(mse(W, y_r)),
+                beta=beta_val,
+                active_dim_scale=1.0,
+                lambda_dpo=1.0,
+                lambda_pos=0.0,
+                lambda_sft=0.0,
+                xp=np,
+            )
+            return float(tot)
+
+        return _fn
+
+    g15 = fd_grad_mat(dpo_scaled_only(15.0), w_ref.copy())
+    g150 = fd_grad_mat(dpo_scaled_only(150.0), w_ref.copy())
+    assert float(np.linalg.norm(g15)) > 0.0
+    np.testing.assert_allclose(g15, g150, rtol=1e-4, atol=1e-7)
+
+    # 2. Verify exact effective gradient decomposition: g_joint == g_dpo_scaled + 0.5*g_w + 1.0*g_sft
+    #    and chosen pull coeff (+1.0) is strictly 2x rejected push coeff (-0.5) at m=0.
+    g_w = fd_grad_mat(lambda W: float(np.mean(mse(W, y_w))), w_ref.copy())
+    g_l = fd_grad_mat(lambda W: float(np.mean(mse(W, y_l))), w_ref.copy())
+    g_sft = fd_grad_mat(lambda W: float(np.mean(mse(W, y_r))), w_ref.copy())
+    g_joint = fd_grad_mat(
+        lambda W: float(
+            balanced_flow_dpo_loss(
+                mse(W, y_w),
+                mse(W, y_l),
+                ref_w,
+                ref_l,
+                np.mean(mse(W, y_r)),
+                beta=150.0,
+                active_dim_scale=1.0,
+                lambda_dpo=1.0,
+                lambda_pos=0.5,
+                lambda_sft=1.0,
+                xp=np,
+            )[0]
+        ),
+        w_ref.copy(),
+    )
+    expected_joint = 1.0 * g_w - 0.5 * g_l + 1.0 * g_sft
+    np.testing.assert_allclose(g_joint, expected_joint, rtol=1e-4, atol=1e-6)
+
+    # 3. Anti-collapse & preference-margin checks:
+    # (a) Distinct (y_w, y_l): step along -(g_dpo_scaled + 0.5*g_pos) strictly improves BOTH chosen MSE and margin
+    g_dpo_pos_sep = fd_grad_mat(
+        lambda W: float(
+            balanced_flow_dpo_loss(
+                mse(W, y_w),
+                mse(W, y_l),
+                ref_w,
+                ref_l,
+                np.mean(mse(W, y_r)),
+                beta=150.0,
+                lambda_dpo=1.0,
+                lambda_pos=0.5,
+                lambda_sft=0.0,
+                xp=np,
+            )[0]
+        ),
+        w_ref.copy(),
+    )
+    w_step_sep = w_ref - 0.05 * g_dpo_pos_sep
+    _, aux_sep = balanced_flow_dpo_loss(
+        mse(w_step_sep, y_w),
+        mse(w_step_sep, y_l),
+        ref_w,
+        ref_l,
+        np.mean(mse(w_step_sep, y_r)),
+        beta=150.0,
+        lambda_dpo=1.0,
+        lambda_pos=0.5,
+        lambda_sft=1.0,
+        xp=np,
+    )
+    assert float(aux_sep["diff_w_mean"]) < 0.0
+    assert float(np.mean(aux_sep["implicit_margin"])) > 0.0
+
+    # (b) Near-identical (y_w, y_l_close): chosen anchor guarantees chosen likelihood still strictly improves (no collapse)
+    y_l_close = y_w + rng.normal(0.0, 0.05, size=y_w.shape)
+    ref_l_close = mse(w_ref, y_l_close)
+    g_dpo_pos_close = fd_grad_mat(
+        lambda W: float(
+            balanced_flow_dpo_loss(
+                mse(W, y_w),
+                mse(W, y_l_close),
+                ref_w,
+                ref_l_close,
+                np.mean(mse(W, y_r)),
+                beta=150.0,
+                lambda_dpo=1.0,
+                lambda_pos=0.5,
+                lambda_sft=0.0,
+                xp=np,
+            )[0]
+        ),
+        w_ref.copy(),
+    )
+    w_step_close = w_ref - 0.05 * g_dpo_pos_close
+    _, aux_close = balanced_flow_dpo_loss(
+        mse(w_step_close, y_w),
+        mse(w_step_close, y_l_close),
+        ref_w,
+        ref_l_close,
+        np.mean(mse(w_step_close, y_r)),
+        beta=150.0,
+        lambda_dpo=1.0,
+        lambda_pos=0.5,
+        lambda_sft=1.0,
+        xp=np,
+    )
+    assert float(aux_close["diff_w_mean"]) < 0.0
+
+
+def test_round2_diagnostic_log_record_and_clip_scale():
+    """Verify clip_scale math and full Round 2 diagnostic schema."""
+    assert compute_clip_scale(0.0, 1.0) == 1.0
+    assert compute_clip_scale(0.05, 1.0) == 1.0
+    assert compute_clip_scale(1.0, 1.0) == 1.0
+    assert compute_clip_scale(4.0, 1.0) == pytest.approx(0.25)
+
+    rec_base = build_dpo_log_record(
+        step=2,
+        totals=[0.012],
+        dpo_raws=[0.69],
+        dpo_scaleds=[0.0046],
+        pos_losses=[0.004],
+        sfts=[0.0038],
+        pi_ws=[0.004],
+        pi_ls=[0.0042],
+        ref_ws=[0.0041],
+        ref_ls=[0.0041],
+        diff_ws=[-0.0001],
+        diff_ls=[0.0001],
+        accs=[0.75],
+        margins=[0.0002, 0.0004],
+        logits=[0.03, 0.06],
+        grad_norm=0.06,
+        grad_clip=1.0,
+        update_norm=0.003,
+        learning_rate=1e-5,
+        vram_in_use_gb=10.7,
+        peak_vram_gb=14.3,
+        elapsed_s=12.5,
+        est_cu=0.04,
+    )
+    required_per_step = {
+        "loss_pi_w",
+        "loss_pi_l",
+        "loss_ref_w",
+        "loss_ref_l",
+        "diff_w_mean",
+        "diff_l_mean",
+        "implicit_margin_mean",
+        "implicit_margin_p90",
+        "scaled_logit_mean",
+        "scaled_logit_p90",
+        "dpo_acc",
+        "loss_dpo_raw",
+        "loss_dpo_scaled",
+        "loss_pos",
+        "loss_sft",
+        "grad_norm",
+        "clip_scale",
+        "update_norm",
+    }
+    assert required_per_step.issubset(rec_base.keys())
+    assert rec_base["clip_scale"] == 1.0
+    assert "grad_norm_dpo" not in rec_base
+
+    rec_diag = build_dpo_log_record(
+        step=10,
+        totals=[0.012],
+        dpo_raws=[0.69],
+        dpo_scaleds=[0.0046],
+        pos_losses=[0.004],
+        sfts=[0.0038],
+        pi_ws=[0.004],
+        pi_ls=[0.0042],
+        ref_ws=[0.0041],
+        ref_ls=[0.0041],
+        diff_ws=[-0.0001],
+        diff_ls=[0.0001],
+        accs=[0.75],
+        margins=[0.0002, 0.0004],
+        logits=[0.03, 0.06],
+        grad_norm=2.5,
+        grad_clip=1.0,
+        update_norm=0.003,
+        learning_rate=1e-5,
+        vram_in_use_gb=10.7,
+        peak_vram_gb=14.3,
+        elapsed_s=35.0,
+        est_cu=0.12,
+        comp_diag=dict(
+            grad_norm_dpo=0.031,
+            grad_norm_pos=0.015,
+            grad_norm_sft=0.029,
+            grad_cosine_dpo_sft=0.12,
+            grad_cosine_dpo_pos=0.45,
+        ),
+    )
+    assert rec_diag["clip_scale"] == pytest.approx(0.4)
+    for k in ("grad_norm_dpo", "grad_norm_pos", "grad_norm_sft", "grad_cosine_dpo_sft", "grad_cosine_dpo_pos"):
+        assert k in rec_diag

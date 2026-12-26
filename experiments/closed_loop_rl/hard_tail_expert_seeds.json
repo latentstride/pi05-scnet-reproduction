@@ -1,0 +1,2372 @@
+{
+  "version": "v2.0.0-alpha.7",
+  "scan_window": {
+    "start": 2026124400,
+    "end_exclusive": 2026128400,
+    "count": 4000,
+    "eligible_after_376_exclusion": 4000,
+    "edge_ge_min_available": 55,
+    "far_ge_min_available": 1593
+  },
+  "criteria": {
+    "edge_pose": {
+      "candidates": 48,
+      "target_accepted": 30,
+      "edge_score_min": 0.805,
+      "formula": "0.50*box_extremity + 0.30*tgt_extremity + 0.20*yaw_extremity"
+    },
+    "far_placement": {
+      "candidates": 48,
+      "target_accepted": 30,
+      "tgt_x_min": 0.19,
+      "per_bin_candidates": 12,
+      "bins": [
+        [
+          "190_205",
+          0.19,
+          0.205
+        ],
+        [
+          "205_220",
+          0.205,
+          0.22
+        ],
+        [
+          "220_235",
+          0.22,
+          0.235
+        ],
+        [
+          "235_250",
+          0.235,
+          0.25
+        ]
+      ],
+      "bin_quotas": {
+        "190_205": 8,
+        "205_220": 7,
+        "220_235": 7,
+        "235_250": 8
+      }
+    },
+    "total_target_accepted": 60
+  },
+  "exclusion_check": {
+    "rng_api": "numpy.random.RandomState",
+    "collection_sha256": "eb4c027bb804810e6b5b74e5c4c9163ca7ed278a1893ecfccbe085cbf072b17d",
+    "holdout_sha256": "3e4ddf919a112a072f6180150fbed339549b968be3fd0dc60eee6358ad4ed2af",
+    "hard_subset_sha256": "68a98bfb157d3e95b2d19cdeb45017f276dfbfec436fe89bd2ad56ab6b033632",
+    "excluded_376_sha256": "bd3aaff5bf9b3410586dbea3f5fb764ad442f5d41c1c32dfdfeeba3189fcfef4",
+    "excluded_counts": {
+      "historical_collection_plus_L": 206,
+      "transfer_H_D1_D2": 130,
+      "RL_TRAIN": 20,
+      "RL_VAL": 20,
+      "total_unique": 376
+    },
+    "overlap_seed_ids": 0,
+    "overlap_geometry_1mm": 0
+  },
+  "strata": {
+    "edge_pose": [
+      2026127859,
+      2026125283,
+      2026125161,
+      2026127051,
+      2026126059,
+      2026126210,
+      2026125724,
+      2026124825,
+      2026125204,
+      2026126927,
+      2026126783,
+      2026126875,
+      2026126228,
+      2026128199,
+      2026127182,
+      2026127352,
+      2026127564,
+      2026124461,
+      2026125129,
+      2026127561,
+      2026126391,
+      2026125016,
+      2026124990,
+      2026124893,
+      2026127631,
+      2026126351,
+      2026125478,
+      2026128389,
+      2026125460,
+      2026128127,
+      2026126389,
+      2026124661,
+      2026126003,
+      2026128025,
+      2026124502,
+      2026126507,
+      2026126240,
+      2026127426,
+      2026125790,
+      2026126489,
+      2026127079,
+      2026125440,
+      2026128147,
+      2026127531,
+      2026128079,
+      2026126879,
+      2026125430,
+      2026124748
+    ],
+    "far_placement": [
+      2026124650,
+      2026125081,
+      2026126961,
+      2026127597,
+      2026124703,
+      2026127432,
+      2026125964,
+      2026125711,
+      2026124457,
+      2026124420,
+      2026127229,
+      2026125094,
+      2026124554,
+      2026127004,
+      2026125194,
+      2026124702,
+      2026126917,
+      2026127829,
+      2026126333,
+      2026125562,
+      2026126613,
+      2026127412,
+      2026127656,
+      2026124565,
+      2026125637,
+      2026125100,
+      2026127937,
+      2026124640,
+      2026127735,
+      2026124709,
+      2026127464,
+      2026124507,
+      2026125748,
+      2026127893,
+      2026126855,
+      2026124412,
+      2026126623,
+      2026124531,
+      2026126428,
+      2026128264,
+      2026125775,
+      2026125990,
+      2026126811,
+      2026124992,
+      2026125872,
+      2026127187,
+      2026125076,
+      2026127846
+    ]
+  },
+  "far_bins": {
+    "190_205": [
+      2026124650,
+      2026124703,
+      2026124457,
+      2026124554,
+      2026126917,
+      2026126613,
+      2026125637,
+      2026127735,
+      2026125748,
+      2026126623,
+      2026125775,
+      2026125872
+    ],
+    "205_220": [
+      2026125081,
+      2026127432,
+      2026124420,
+      2026127004,
+      2026127829,
+      2026127412,
+      2026125100,
+      2026124709,
+      2026127893,
+      2026124531,
+      2026125990,
+      2026127187
+    ],
+    "220_235": [
+      2026126961,
+      2026125964,
+      2026127229,
+      2026125194,
+      2026126333,
+      2026127656,
+      2026127937,
+      2026127464,
+      2026126855,
+      2026126428,
+      2026126811,
+      2026125076
+    ],
+    "235_250": [
+      2026127597,
+      2026125711,
+      2026125094,
+      2026124702,
+      2026125562,
+      2026124565,
+      2026124640,
+      2026124507,
+      2026124412,
+      2026128264,
+      2026124992,
+      2026127846
+    ]
+  },
+  "summary": {
+    "overall": {
+      "count": 96,
+      "tgt_x_min": 0.1005,
+      "tgt_x_mean": 0.2006,
+      "tgt_x_max": 0.25,
+      "box_x_range": [
+        -0.2499,
+        -0.0503
+      ],
+      "box_y_range": [
+        0.0002,
+        0.25
+      ],
+      "edge_score_min": 0.2347,
+      "edge_score_mean": 0.6916,
+      "edge_score_max": 0.9219
+    },
+    "edge_pose": {
+      "count": 48,
+      "tgt_x_min": 0.1005,
+      "tgt_x_mean": 0.1814,
+      "tgt_x_max": 0.2493,
+      "box_x_range": [
+        -0.2499,
+        -0.0503
+      ],
+      "box_y_range": [
+        0.0005,
+        0.25
+      ],
+      "edge_score_min": 0.8073,
+      "edge_score_mean": 0.8405,
+      "edge_score_max": 0.9219
+    },
+    "far_placement": {
+      "count": 48,
+      "tgt_x_min": 0.19,
+      "tgt_x_mean": 0.2199,
+      "tgt_x_max": 0.25,
+      "box_x_range": [
+        -0.2472,
+        -0.0563
+      ],
+      "box_y_range": [
+        0.0002,
+        0.2491
+      ],
+      "edge_score_min": 0.2347,
+      "edge_score_mean": 0.5427,
+      "edge_score_max": 0.7822
+    },
+    "far_bins": {
+      "190_205": {
+        "count": 12,
+        "tgt_x_min": 0.19,
+        "tgt_x_mean": 0.1975,
+        "tgt_x_max": 0.2048,
+        "box_x_range": [
+          -0.2459,
+          -0.0563
+        ],
+        "box_y_range": [
+          0.0632,
+          0.2442
+        ],
+        "edge_score_min": 0.319,
+        "edge_score_mean": 0.5043,
+        "edge_score_max": 0.6145
+      },
+      "205_220": {
+        "count": 12,
+        "tgt_x_min": 0.2051,
+        "tgt_x_mean": 0.2126,
+        "tgt_x_max": 0.22,
+        "box_x_range": [
+          -0.2455,
+          -0.0999
+        ],
+        "box_y_range": [
+          0.0613,
+          0.2295
+        ],
+        "edge_score_min": 0.2347,
+        "edge_score_mean": 0.4822,
+        "edge_score_max": 0.6753
+      },
+      "220_235": {
+        "count": 12,
+        "tgt_x_min": 0.22,
+        "tgt_x_mean": 0.227,
+        "tgt_x_max": 0.2349,
+        "box_x_range": [
+          -0.2196,
+          -0.0659
+        ],
+        "box_y_range": [
+          0.0002,
+          0.2491
+        ],
+        "edge_score_min": 0.4623,
+        "edge_score_mean": 0.5807,
+        "edge_score_max": 0.7671
+      },
+      "235_250": {
+        "count": 12,
+        "tgt_x_min": 0.235,
+        "tgt_x_mean": 0.2423,
+        "tgt_x_max": 0.25,
+        "box_x_range": [
+          -0.2472,
+          -0.1067
+        ],
+        "box_y_range": [
+          0.0154,
+          0.2167
+        ],
+        "edge_score_min": 0.4527,
+        "edge_score_mean": 0.6037,
+        "edge_score_max": 0.7822
+      }
+    }
+  },
+  "candidates": [
+    {
+      "seed": 2026124650,
+      "box_x": -0.05628855,
+      "box_y": 0.16951955,
+      "box_yaw": 0.13837689,
+      "tgt_x": 0.19002824,
+      "tgt_y": 0.18060167,
+      "signature_mm": [
+        -56,
+        170,
+        190,
+        181
+      ],
+      "box_extremity": 0.708883,
+      "tgt_extremity": 0.212552,
+      "yaw_extremity": 0.691884,
+      "edge_score": 0.556584,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 0
+    },
+    {
+      "seed": 2026127859,
+      "box_x": -0.24225294,
+      "box_y": 0.0045335,
+      "box_yaw": 0.19701802,
+      "tgt_x": 0.22728016,
+      "tgt_y": 0.15077139,
+      "signature_mm": [
+        -242,
+        5,
+        227,
+        151
+      ],
+      "box_extremity": 0.943356,
+      "tgt_extremity": 0.84414,
+      "yaw_extremity": 0.98509,
+      "edge_score": 0.921938,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 0
+    },
+    {
+      "seed": 2026125081,
+      "box_x": -0.24545152,
+      "box_y": 0.22408474,
+      "box_yaw": -0.01968432,
+      "tgt_x": 0.20505144,
+      "tgt_y": 0.18619441,
+      "signature_mm": [
+        -245,
+        224,
+        205,
+        186
+      ],
+      "box_extremity": 0.877336,
+      "tgt_extremity": 0.424884,
+      "yaw_extremity": 0.098422,
+      "edge_score": 0.585818,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 1
+    },
+    {
+      "seed": 2026125283,
+      "box_x": -0.06203138,
+      "box_y": 0.00399193,
+      "box_yaw": -0.16827176,
+      "tgt_x": 0.10577521,
+      "tgt_y": 0.15144249,
+      "signature_mm": [
+        -62,
+        4,
+        106,
+        151
+      ],
+      "box_extremity": 0.924932,
+      "tgt_extremity": 0.932699,
+      "yaw_extremity": 0.841359,
+      "edge_score": 0.910547,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 1
+    },
+    {
+      "seed": 2026126961,
+      "box_x": -0.21957498,
+      "box_y": 0.02051233,
+      "box_yaw": 0.01938114,
+      "tgt_x": 0.22000457,
+      "tgt_y": 0.15726822,
+      "signature_mm": [
+        -220,
+        21,
+        220,
+        157
+      ],
+      "box_extremity": 0.769025,
+      "tgt_extremity": 0.656939,
+      "yaw_extremity": 0.096906,
+      "edge_score": 0.600975,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 2
+    },
+    {
+      "seed": 2026125161,
+      "box_x": -0.21923586,
+      "box_y": 0.2422073,
+      "box_yaw": -0.19845757,
+      "tgt_x": 0.24932588,
+      "tgt_y": 0.19935859,
+      "signature_mm": [
+        -219,
+        242,
+        249,
+        199
+      ],
+      "box_extremity": 0.824186,
+      "tgt_extremity": 0.982713,
+      "yaw_extremity": 0.992288,
+      "edge_score": 0.905364,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 2
+    },
+    {
+      "seed": 2026127597,
+      "box_x": -0.21655705,
+      "box_y": 0.01541484,
+      "box_yaw": -0.14140743,
+      "tgt_x": 0.23501529,
+      "tgt_y": 0.15615675,
+      "signature_mm": [
+        -217,
+        15,
+        235,
+        156
+      ],
+      "box_extremity": 0.778317,
+      "tgt_extremity": 0.777314,
+      "yaw_extremity": 0.707037,
+      "edge_score": 0.76376,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 3
+    },
+    {
+      "seed": 2026127051,
+      "box_x": -0.05025921,
+      "box_y": 0.01112255,
+      "box_yaw": -0.18229008,
+      "tgt_x": 0.24922389,
+      "tgt_y": 0.16314729,
+      "signature_mm": [
+        -50,
+        11,
+        249,
+        163
+      ],
+      "box_extremity": 0.955191,
+      "tgt_extremity": 0.775948,
+      "yaw_extremity": 0.91145,
+      "edge_score": 0.89267,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 3
+    },
+    {
+      "seed": 2026124703,
+      "box_x": -0.16252007,
+      "box_y": 0.24416796,
+      "box_yaw": 0.13239758,
+      "tgt_x": 0.19135373,
+      "tgt_y": 0.17134168,
+      "signature_mm": [
+        -163,
+        244,
+        191,
+        171
+      ],
+      "box_extremity": 0.679904,
+      "tgt_extremity": 0.185686,
+      "yaw_extremity": 0.661988,
+      "edge_score": 0.528056,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 4
+    },
+    {
+      "seed": 2026126059,
+      "box_x": -0.23233563,
+      "box_y": 0.00449703,
+      "box_yaw": 0.18196364,
+      "tgt_x": 0.23850413,
+      "tgt_y": 0.15343548,
+      "signature_mm": [
+        -232,
+        4,
+        239,
+        153
+      ],
+      "box_extremity": 0.896453,
+      "tgt_extremity": 0.854688,
+      "yaw_extremity": 0.909818,
+      "edge_score": 0.886597,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 4
+    },
+    {
+      "seed": 2026127432,
+      "box_x": -0.09991663,
+      "box_y": 0.21138095,
+      "box_yaw": 0.04655365,
+      "tgt_x": 0.20658716,
+      "tgt_y": 0.15512635,
+      "signature_mm": [
+        -100,
+        211,
+        207,
+        155
+      ],
+      "box_extremity": 0.603482,
+      "tgt_extremity": 0.636128,
+      "yaw_extremity": 0.232768,
+      "edge_score": 0.539133,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 5
+    },
+    {
+      "seed": 2026126210,
+      "box_x": -0.05619201,
+      "box_y": 0.24675057,
+      "box_yaw": 0.18927094,
+      "tgt_x": 0.24884024,
+      "tgt_y": 0.17412227,
+      "signature_mm": [
+        -56,
+        247,
+        249,
+        174
+      ],
+      "box_extremity": 0.956211,
+      "tgt_extremity": 0.696615,
+      "yaw_extremity": 0.946355,
+      "edge_score": 0.876361,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 5
+    },
+    {
+      "seed": 2026125964,
+      "box_x": -0.06590798,
+      "box_y": 0.19272532,
+      "box_yaw": -0.0015506,
+      "tgt_x": 0.22082326,
+      "tgt_y": 0.19183962,
+      "signature_mm": [
+        -66,
+        193,
+        221,
+        192
+      ],
+      "box_extremity": 0.707353,
+      "tgt_extremity": 0.643043,
+      "yaw_extremity": 0.007753,
+      "edge_score": 0.54814,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 6
+    },
+    {
+      "seed": 2026125724,
+      "box_x": -0.09244221,
+      "box_y": 0.00052067,
+      "box_yaw": 0.16962424,
+      "tgt_x": 0.10123392,
+      "tgt_y": 0.19977915,
+      "signature_mm": [
+        -92,
+        1,
+        101,
+        200
+      ],
+      "box_extremity": 0.813319,
+      "tgt_extremity": 0.987364,
+      "yaw_extremity": 0.848121,
+      "edge_score": 0.872493,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 6
+    },
+    {
+      "seed": 2026125711,
+      "box_x": -0.24722018,
+      "box_y": 0.14545595,
+      "box_yaw": -0.08886241,
+      "tgt_x": 0.23617755,
+      "tgt_y": 0.16459541,
+      "signature_mm": [
+        -247,
+        145,
+        236,
+        165
+      ],
+      "box_extremity": 0.697122,
+      "tgt_extremity": 0.647525,
+      "yaw_extremity": 0.444312,
+      "edge_score": 0.631681,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 7
+    },
+    {
+      "seed": 2026124825,
+      "box_x": -0.24796731,
+      "box_y": 0.02900336,
+      "box_yaw": -0.19149575,
+      "tgt_x": 0.10617108,
+      "tgt_y": 0.15838032,
+      "signature_mm": [
+        -248,
+        29,
+        106,
+        158
+      ],
+      "box_extremity": 0.880211,
+      "tgt_extremity": 0.801296,
+      "yaw_extremity": 0.957479,
+      "edge_score": 0.87199,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 7
+    },
+    {
+      "seed": 2026124457,
+      "box_x": -0.0992874,
+      "box_y": 0.15368707,
+      "box_yaw": 0.05667305,
+      "tgt_x": 0.19272255,
+      "tgt_y": 0.17002456,
+      "signature_mm": [
+        -99,
+        154,
+        193,
+        170
+      ],
+      "box_extremity": 0.393602,
+      "tgt_extremity": 0.218456,
+      "yaw_extremity": 0.283365,
+      "edge_score": 0.319011,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 8
+    },
+    {
+      "seed": 2026125204,
+      "box_x": -0.0634009,
+      "box_y": 0.03045683,
+      "box_yaw": 0.19776859,
+      "tgt_x": 0.23722042,
+      "tgt_y": 0.15186924,
+      "signature_mm": [
+        -63,
+        30,
+        237,
+        152
+      ],
+      "box_extremity": 0.813019,
+      "tgt_extremity": 0.87872,
+      "yaw_extremity": 0.988843,
+      "edge_score": 0.867894,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 8
+    },
+    {
+      "seed": 2026124420,
+      "box_x": -0.17553414,
+      "box_y": 0.0720194,
+      "box_yaw": -0.13136182,
+      "tgt_x": 0.20778883,
+      "tgt_y": 0.19110058,
+      "signature_mm": [
+        -176,
+        72,
+        208,
+        191
+      ],
+      "box_extremity": 0.349888,
+      "tgt_extremity": 0.550407,
+      "yaw_extremity": 0.656809,
+      "edge_score": 0.471428,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 9
+    },
+    {
+      "seed": 2026126927,
+      "box_x": -0.23218863,
+      "box_y": 0.24308782,
+      "box_yaw": 0.18857988,
+      "tgt_x": 0.23948734,
+      "tgt_y": 0.15833258,
+      "signature_mm": [
+        -232,
+        243,
+        239,
+        158
+      ],
+      "box_extremity": 0.885426,
+      "tgt_extremity": 0.769348,
+      "yaw_extremity": 0.942899,
+      "edge_score": 0.862098,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 9
+    },
+    {
+      "seed": 2026127229,
+      "box_x": -0.13406081,
+      "box_y": 0.12159763,
+      "box_yaw": 0.1638282,
+      "tgt_x": 0.22199317,
+      "tgt_y": 0.15075302,
+      "signature_mm": [
+        -134,
+        122,
+        222,
+        151
+      ],
+      "box_extremity": 0.114339,
+      "tgt_extremity": 0.816475,
+      "yaw_extremity": 0.819141,
+      "edge_score": 0.46594,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 10
+    },
+    {
+      "seed": 2026126783,
+      "box_x": -0.07570055,
+      "box_y": 0.23904088,
+      "box_yaw": -0.17930956,
+      "tgt_x": 0.10051027,
+      "tgt_y": 0.15736925,
+      "signature_mm": [
+        -76,
+        239,
+        101,
+        157
+      ],
+      "box_extremity": 0.83198,
+      "tgt_extremity": 0.861333,
+      "yaw_extremity": 0.896548,
+      "edge_score": 0.853699,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 10
+    },
+    {
+      "seed": 2026125094,
+      "box_x": -0.24529964,
+      "box_y": 0.08205178,
+      "box_yaw": -0.13392957,
+      "tgt_x": 0.23731922,
+      "tgt_y": 0.17137069,
+      "signature_mm": [
+        -245,
+        82,
+        237,
+        171
+      ],
+      "box_extremity": 0.716329,
+      "tgt_extremity": 0.596451,
+      "yaw_extremity": 0.669648,
+      "edge_score": 0.671029,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 11
+    },
+    {
+      "seed": 2026126875,
+      "box_x": -0.09255564,
+      "box_y": 0.01114816,
+      "box_yaw": 0.1986315,
+      "tgt_x": 0.10121113,
+      "tgt_y": 0.19521455,
+      "signature_mm": [
+        -93,
+        11,
+        101,
+        195
+      ],
+      "box_extremity": 0.761436,
+      "tgt_extremity": 0.900491,
+      "yaw_extremity": 0.993158,
+      "edge_score": 0.849497,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 11
+    },
+    {
+      "seed": 2026124554,
+      "box_x": -0.10368662,
+      "box_y": 0.22002484,
+      "box_yaw": 0.03370992,
+      "tgt_x": 0.19417734,
+      "tgt_y": 0.16729786,
+      "signature_mm": [
+        -104,
+        220,
+        194,
+        167
+      ],
+      "box_extremity": 0.629442,
+      "tgt_extremity": 0.283106,
+      "yaw_extremity": 0.16855,
+      "edge_score": 0.433363,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 12
+    },
+    {
+      "seed": 2026126228,
+      "box_x": -0.22352827,
+      "box_y": 0.24924013,
+      "box_yaw": -0.19791689,
+      "tgt_x": 0.11687305,
+      "tgt_y": 0.19074909,
+      "signature_mm": [
+        -224,
+        249,
+        117,
+        191
+      ],
+      "box_extremity": 0.87422,
+      "tgt_extremity": 0.706229,
+      "yaw_extremity": 0.989584,
+      "edge_score": 0.846895,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 12
+    },
+    {
+      "seed": 2026127004,
+      "box_x": -0.15017187,
+      "box_y": 0.12988105,
+      "box_yaw": -0.08811187,
+      "tgt_x": 0.209316,
+      "tgt_y": 0.18568419,
+      "signature_mm": [
+        -150,
+        130,
+        209,
+        186
+      ],
+      "box_extremity": 0.027638,
+      "tgt_extremity": 0.442714,
+      "yaw_extremity": 0.440559,
+      "edge_score": 0.234745,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 13
+    },
+    {
+      "seed": 2026128199,
+      "box_x": -0.05282987,
+      "box_y": 0.01322121,
+      "box_yaw": 0.16324999,
+      "tgt_x": 0.14271726,
+      "tgt_y": 0.19806551,
+      "signature_mm": [
+        -53,
+        13,
+        143,
+        198
+      ],
+      "box_extremity": 0.93377,
+      "tgt_extremity": 0.719897,
+      "yaw_extremity": 0.81625,
+      "edge_score": 0.846104,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 13
+    },
+    {
+      "seed": 2026125194,
+      "box_x": -0.104533,
+      "box_y": 0.00022961,
+      "box_yaw": 0.18564413,
+      "tgt_x": 0.22324846,
+      "tgt_y": 0.1699843,
+      "signature_mm": [
+        -105,
+        0,
+        223,
+        170
+      ],
+      "box_extremity": 0.775582,
+      "tgt_extremity": 0.476499,
+      "yaw_extremity": 0.928221,
+      "edge_score": 0.716385,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 14
+    },
+    {
+      "seed": 2026127182,
+      "box_x": -0.24785856,
+      "box_y": 0.23681091,
+      "box_yaw": 0.15138958,
+      "tgt_x": 0.13910032,
+      "tgt_y": 0.15134214,
+      "signature_mm": [
+        -248,
+        237,
+        139,
+        151
+      ],
+      "box_extremity": 0.93748,
+      "tgt_extremity": 0.749876,
+      "yaw_extremity": 0.756948,
+      "edge_score": 0.845092,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 14
+    },
+    {
+      "seed": 2026124702,
+      "box_x": -0.13844083,
+      "box_y": 0.0930615,
+      "box_yaw": -0.11457803,
+      "tgt_x": 0.23895083,
+      "tgt_y": 0.15659053,
+      "signature_mm": [
+        -138,
+        93,
+        239,
+        157
+      ],
+      "box_extremity": 0.1983,
+      "tgt_extremity": 0.796653,
+      "yaw_extremity": 0.57289,
+      "edge_score": 0.452724,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 15
+    },
+    {
+      "seed": 2026127352,
+      "box_x": -0.24381746,
+      "box_y": 0.00095257,
+      "box_yaw": -0.18713905,
+      "tgt_x": 0.12981667,
+      "tgt_y": 0.18885166,
+      "signature_mm": [
+        -244,
+        1,
+        130,
+        189
+      ],
+      "box_extremity": 0.965657,
+      "tgt_extremity": 0.578761,
+      "yaw_extremity": 0.935695,
+      "edge_score": 0.843596,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 15
+    },
+    {
+      "seed": 2026126917,
+      "box_x": -0.24589776,
+      "box_y": 0.15287004,
+      "box_yaw": -0.09281211,
+      "tgt_x": 0.19547325,
+      "tgt_y": 0.18304459,
+      "signature_mm": [
+        -246,
+        153,
+        195,
+        183
+      ],
+      "box_extremity": 0.696186,
+      "tgt_extremity": 0.29838,
+      "yaw_extremity": 0.464061,
+      "edge_score": 0.530419,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 16
+    },
+    {
+      "seed": 2026127564,
+      "box_x": -0.06626337,
+      "box_y": 0.24397104,
+      "box_yaw": 0.18443477,
+      "tgt_x": 0.1604295,
+      "tgt_y": 0.15063095,
+      "signature_mm": [
+        -66,
+        244,
+        160,
+        151
+      ],
+      "box_extremity": 0.896394,
+      "tgt_extremity": 0.702817,
+      "yaw_extremity": 0.922174,
+      "edge_score": 0.843477,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 16
+    },
+    {
+      "seed": 2026127829,
+      "box_x": -0.23328244,
+      "box_y": 0.17209681,
+      "box_yaw": -0.15509443,
+      "tgt_x": 0.21085494,
+      "tgt_y": 0.19490982,
+      "signature_mm": [
+        -233,
+        172,
+        211,
+        195
+      ],
+      "box_extremity": 0.646357,
+      "tgt_extremity": 0.656806,
+      "yaw_extremity": 0.775472,
+      "edge_score": 0.675315,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 17
+    },
+    {
+      "seed": 2026124461,
+      "box_x": -0.06798354,
+      "box_y": 0.01366748,
+      "box_yaw": -0.18308887,
+      "tgt_x": 0.1241935,
+      "tgt_y": 0.19635549,
+      "signature_mm": [
+        -68,
+        14,
+        124,
+        196
+      ],
+      "box_extremity": 0.856138,
+      "tgt_extremity": 0.770905,
+      "yaw_extremity": 0.915444,
+      "edge_score": 0.84243,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 17
+    },
+    {
+      "seed": 2026126333,
+      "box_x": -0.11262177,
+      "box_y": 0.01726434,
+      "box_yaw": -0.09822461,
+      "tgt_x": 0.22461831,
+      "tgt_y": 0.17691846,
+      "signature_mm": [
+        -113,
+        17,
+        225,
+        177
+      ],
+      "box_extremity": 0.664289,
+      "tgt_extremity": 0.470942,
+      "yaw_extremity": 0.491123,
+      "edge_score": 0.571652,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 18
+    },
+    {
+      "seed": 2026125129,
+      "box_x": -0.07740471,
+      "box_y": 0.23239033,
+      "box_yaw": 0.17121457,
+      "tgt_x": 0.24744575,
+      "tgt_y": 0.19634368,
+      "signature_mm": [
+        -77,
+        232,
+        247,
+        196
+      ],
+      "box_extremity": 0.79533,
+      "tgt_extremity": 0.911573,
+      "yaw_extremity": 0.856073,
+      "edge_score": 0.842351,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 18
+    },
+    {
+      "seed": 2026125562,
+      "box_x": -0.11921899,
+      "box_y": 0.0475964,
+      "box_yaw": 0.04091596,
+      "tgt_x": 0.2402939,
+      "tgt_y": 0.17801824,
+      "signature_mm": [
+        -119,
+        48,
+        240,
+        178
+      ],
+      "box_extremity": 0.488974,
+      "tgt_extremity": 0.621488,
+      "yaw_extremity": 0.20458,
+      "edge_score": 0.471849,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 19
+    },
+    {
+      "seed": 2026127561,
+      "box_x": -0.07770859,
+      "box_y": 0.00538186,
+      "box_yaw": 0.17192185,
+      "tgt_x": 0.11146315,
+      "tgt_y": 0.15548817,
+      "signature_mm": [
+        -78,
+        5,
+        111,
+        155
+      ],
+      "box_extremity": 0.848042,
+      "tgt_extremity": 0.814498,
+      "yaw_extremity": 0.859609,
+      "edge_score": 0.840292,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 19
+    },
+    {
+      "seed": 2026126613,
+      "box_x": -0.12084063,
+      "box_y": 0.20337431,
+      "box_yaw": -0.00094564,
+      "tgt_x": 0.19692783,
+      "tgt_y": 0.15284479,
+      "signature_mm": [
+        -121,
+        203,
+        197,
+        153
+      ],
+      "box_extremity": 0.488952,
+      "tgt_extremity": 0.659866,
+      "yaw_extremity": 0.004728,
+      "edge_score": 0.443382,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 20
+    },
+    {
+      "seed": 2026126391,
+      "box_x": -0.23801882,
+      "box_y": 0.01496063,
+      "box_yaw": 0.12845596,
+      "tgt_x": 0.11253843,
+      "tgt_y": 0.15069437,
+      "signature_mm": [
+        -238,
+        15,
+        113,
+        151
+      ],
+      "box_extremity": 0.880252,
+      "tgt_extremity": 0.905211,
+      "yaw_extremity": 0.64228,
+      "edge_score": 0.840145,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 20
+    },
+    {
+      "seed": 2026127412,
+      "box_x": -0.12570497,
+      "box_y": 0.20360796,
+      "box_yaw": 0.1068961,
+      "tgt_x": 0.21200635,
+      "tgt_y": 0.15582241,
+      "signature_mm": [
+        -126,
+        204,
+        212,
+        156
+      ],
+      "box_extremity": 0.476705,
+      "tgt_extremity": 0.644945,
+      "yaw_extremity": 0.53448,
+      "edge_score": 0.538732,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 21
+    },
+    {
+      "seed": 2026125016,
+      "box_x": -0.05266069,
+      "box_y": 0.22794485,
+      "box_yaw": -0.17522065,
+      "tgt_x": 0.22458395,
+      "tgt_y": 0.19406831,
+      "signature_mm": [
+        -53,
+        228,
+        225,
+        194
+      ],
+      "box_extremity": 0.901594,
+      "tgt_extremity": 0.713736,
+      "yaw_extremity": 0.876103,
+      "edge_score": 0.840139,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 21
+    },
+    {
+      "seed": 2026127656,
+      "box_x": -0.210556,
+      "box_y": 0.0943753,
+      "box_yaw": -0.08835927,
+      "tgt_x": 0.22604705,
+      "tgt_y": 0.18191069,
+      "signature_mm": [
+        -211,
+        94,
+        226,
+        182
+      ],
+      "box_extremity": 0.461913,
+      "tgt_extremity": 0.519454,
+      "yaw_extremity": 0.441796,
+      "edge_score": 0.475152,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 22
+    },
+    {
+      "seed": 2026124990,
+      "box_x": -0.23344877,
+      "box_y": 0.20603656,
+      "box_yaw": -0.17716025,
+      "tgt_x": 0.2460538,
+      "tgt_y": 0.15141606,
+      "signature_mm": [
+        -233,
+        206,
+        246,
+        151
+      ],
+      "box_extremity": 0.747212,
+      "tgt_extremity": 0.945373,
+      "yaw_extremity": 0.885801,
+      "edge_score": 0.834378,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 22
+    },
+    {
+      "seed": 2026124565,
+      "box_x": -0.1677782,
+      "box_y": 0.06926859,
+      "box_yaw": 0.09001903,
+      "tgt_x": 0.24179933,
+      "tgt_y": 0.18126757,
+      "signature_mm": [
+        -168,
+        69,
+        242,
+        181
+      ],
+      "box_extremity": 0.339404,
+      "tgt_extremity": 0.654264,
+      "yaw_extremity": 0.450095,
+      "edge_score": 0.456,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 23
+    },
+    {
+      "seed": 2026124893,
+      "box_x": -0.05189182,
+      "box_y": 0.22397413,
+      "box_yaw": -0.17270129,
+      "tgt_x": 0.12821874,
+      "tgt_y": 0.19474463,
+      "signature_mm": [
+        -52,
+        224,
+        128,
+        195
+      ],
+      "box_extremity": 0.891476,
+      "tgt_extremity": 0.711627,
+      "yaw_extremity": 0.863506,
+      "edge_score": 0.831927,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 23
+    },
+    {
+      "seed": 2026125637,
+      "box_x": -0.20799424,
+      "box_y": 0.06602129,
+      "box_yaw": 0.08559549,
+      "tgt_x": 0.19840453,
+      "tgt_y": 0.15407228,
+      "signature_mm": [
+        -208,
+        66,
+        198,
+        154
+      ],
+      "box_extremity": 0.528657,
+      "tgt_extremity": 0.631717,
+      "yaw_extremity": 0.427977,
+      "edge_score": 0.539439,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 24
+    },
+    {
+      "seed": 2026127631,
+      "box_x": -0.24927361,
+      "box_y": 0.21766101,
+      "box_yaw": 0.11805358,
+      "tgt_x": 0.2479576,
+      "tgt_y": 0.19646364,
+      "signature_mm": [
+        -249,
+        218,
+        248,
+        196
+      ],
+      "box_extremity": 0.87608,
+      "tgt_extremity": 0.917436,
+      "yaw_extremity": 0.590268,
+      "edge_score": 0.831325,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 24
+    },
+    {
+      "seed": 2026125100,
+      "box_x": -0.10674877,
+      "box_y": 0.18782883,
+      "box_yaw": 0.05943458,
+      "tgt_x": 0.21306907,
+      "tgt_y": 0.17502281,
+      "signature_mm": [
+        -107,
+        188,
+        213,
+        175
+      ],
+      "box_extremity": 0.468884,
+      "tgt_extremity": 0.358919,
+      "yaw_extremity": 0.297173,
+      "edge_score": 0.401552,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 25
+    },
+    {
+      "seed": 2026126351,
+      "box_x": -0.23826465,
+      "box_y": 0.24623635,
+      "box_yaw": -0.16233774,
+      "tgt_x": 0.17181552,
+      "tgt_y": 0.15083603,
+      "signature_mm": [
+        -238,
+        246,
+        172,
+        151
+      ],
+      "box_extremity": 0.927295,
+      "tgt_extremity": 0.684119,
+      "yaw_extremity": 0.811689,
+      "edge_score": 0.831221,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 25
+    },
+    {
+      "seed": 2026127937,
+      "box_x": -0.11110996,
+      "box_y": 0.1246721,
+      "box_yaw": -0.16378606,
+      "tgt_x": 0.227542,
+      "tgt_y": 0.18229451,
+      "signature_mm": [
+        -111,
+        125,
+        228,
+        182
+      ],
+      "box_extremity": 0.275,
+      "tgt_extremity": 0.536619,
+      "yaw_extremity": 0.81893,
+      "edge_score": 0.462272,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 26
+    },
+    {
+      "seed": 2026125478,
+      "box_x": -0.23642327,
+      "box_y": 0.23020782,
+      "box_yaw": 0.18463935,
+      "tgt_x": 0.24862874,
+      "tgt_y": 0.18307129,
+      "signature_mm": [
+        -236,
+        230,
+        249,
+        183
+      ],
+      "box_extremity": 0.853022,
+      "tgt_extremity": 0.730753,
+      "yaw_extremity": 0.923197,
+      "edge_score": 0.830376,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 26
+    },
+    {
+      "seed": 2026124640,
+      "box_x": -0.20873849,
+      "box_y": 0.18364175,
+      "box_yaw": -0.00441949,
+      "tgt_x": 0.24296205,
+      "tgt_y": 0.16680874,
+      "signature_mm": [
+        -209,
+        184,
+        243,
+        167
+      ],
+      "box_extremity": 0.531558,
+      "tgt_extremity": 0.681352,
+      "yaw_extremity": 0.022097,
+      "edge_score": 0.474604,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 27
+    },
+    {
+      "seed": 2026128389,
+      "box_x": -0.06891585,
+      "box_y": 0.22174378,
+      "box_yaw": -0.19436757,
+      "tgt_x": 0.1255187,
+      "tgt_y": 0.19780793,
+      "signature_mm": [
+        -69,
+        222,
+        126,
+        198
+      ],
+      "box_extremity": 0.792611,
+      "tgt_extremity": 0.796114,
+      "yaw_extremity": 0.971838,
+      "edge_score": 0.829507,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 27
+    },
+    {
+      "seed": 2026127735,
+      "box_x": -0.19848231,
+      "box_y": 0.22909695,
+      "box_yaw": 0.01601918,
+      "tgt_x": 0.19955689,
+      "tgt_y": 0.16286609,
+      "signature_mm": [
+        -198,
+        229,
+        200,
+        163
+      ],
+      "box_extremity": 0.681384,
+      "tgt_extremity": 0.413992,
+      "yaw_extremity": 0.080096,
+      "edge_score": 0.480909,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 28
+    },
+    {
+      "seed": 2026125460,
+      "box_x": -0.06533077,
+      "box_y": 0.2304953,
+      "box_yaw": 0.19685967,
+      "tgt_x": 0.17528939,
+      "tgt_y": 0.19956395,
+      "signature_mm": [
+        -65,
+        230,
+        175,
+        200
+      ],
+      "box_extremity": 0.845328,
+      "tgt_extremity": 0.694779,
+      "yaw_extremity": 0.984298,
+      "edge_score": 0.827958,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 28
+    },
+    {
+      "seed": 2026124709,
+      "box_x": -0.16659202,
+      "box_y": 0.06130871,
+      "box_yaw": -0.18202862,
+      "tgt_x": 0.21462862,
+      "tgt_y": 0.18018492,
+      "signature_mm": [
+        -167,
+        61,
+        215,
+        180
+      ],
+      "box_extremity": 0.378913,
+      "tgt_extremity": 0.401373,
+      "yaw_extremity": 0.910143,
+      "edge_score": 0.491897,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 29
+    },
+    {
+      "seed": 2026128127,
+      "box_x": -0.24792199,
+      "box_y": 0.24996083,
+      "box_yaw": -0.15298249,
+      "tgt_x": 0.23232919,
+      "tgt_y": 0.18420577,
+      "signature_mm": [
+        -248,
+        250,
+        232,
+        184
+      ],
+      "box_extremity": 0.989506,
+      "tgt_extremity": 0.599952,
+      "yaw_extremity": 0.764912,
+      "edge_score": 0.827721,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 29
+    },
+    {
+      "seed": 2026127464,
+      "box_x": -0.13780131,
+      "box_y": 0.24912402,
+      "box_yaw": 0.0456569,
+      "tgt_x": 0.22902829,
+      "tgt_y": 0.15442684,
+      "signature_mm": [
+        -138,
+        249,
+        229,
+        154
+      ],
+      "box_extremity": 0.70743,
+      "tgt_extremity": 0.773353,
+      "yaw_extremity": 0.228284,
+      "edge_score": 0.631378,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 30
+    },
+    {
+      "seed": 2026126389,
+      "box_x": -0.07624455,
+      "box_y": 0.01253058,
+      "box_yaw": -0.15502294,
+      "tgt_x": 0.10538817,
+      "tgt_y": 0.1552198,
+      "signature_mm": [
+        -76,
+        13,
+        105,
+        155
+      ],
+      "box_extremity": 0.822662,
+      "tgt_extremity": 0.862406,
+      "yaw_extremity": 0.775115,
+      "edge_score": 0.825076,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 30
+    },
+    {
+      "seed": 2026124507,
+      "box_x": -0.2344708,
+      "box_y": 0.10036682,
+      "box_yaw": 0.10665905,
+      "tgt_x": 0.24427227,
+      "tgt_y": 0.15521056,
+      "signature_mm": [
+        -234,
+        100,
+        244,
+        155
+      ],
+      "box_extremity": 0.613338,
+      "tgt_extremity": 0.860142,
+      "yaw_extremity": 0.533295,
+      "edge_score": 0.67137,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 31
+    },
+    {
+      "seed": 2026124661,
+      "box_x": -0.23092752,
+      "box_y": 0.0137376,
+      "box_yaw": -0.17920975,
+      "tgt_x": 0.23994871,
+      "tgt_y": 0.16094712,
+      "signature_mm": [
+        -231,
+        14,
+        240,
+        161
+      ],
+      "box_extremity": 0.850648,
+      "tgt_extremity": 0.730034,
+      "yaw_extremity": 0.896049,
+      "edge_score": 0.823544,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 31
+    },
+    {
+      "seed": 2026125748,
+      "box_x": -0.06568316,
+      "box_y": 0.1068564,
+      "box_yaw": -0.04741787,
+      "tgt_x": 0.20087142,
+      "tgt_y": 0.19839144,
+      "signature_mm": [
+        -66,
+        107,
+        201,
+        198
+      ],
+      "box_extremity": 0.60498,
+      "tgt_extremity": 0.705141,
+      "yaw_extremity": 0.237089,
+      "edge_score": 0.56145,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 32
+    },
+    {
+      "seed": 2026126003,
+      "box_x": -0.23297807,
+      "box_y": 0.23410923,
+      "box_yaw": 0.1791441,
+      "tgt_x": 0.24061747,
+      "tgt_y": 0.16174337,
+      "signature_mm": [
+        -233,
+        234,
+        241,
+        162
+      ],
+      "box_extremity": 0.8516,
+      "tgt_extremity": 0.723405,
+      "yaw_extremity": 0.89572,
+      "edge_score": 0.821966,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 32
+    },
+    {
+      "seed": 2026127893,
+      "box_x": -0.22572284,
+      "box_y": 0.11827449,
+      "box_yaw": -0.18259111,
+      "tgt_x": 0.21601818,
+      "tgt_y": 0.17334253,
+      "signature_mm": [
+        -226,
+        118,
+        216,
+        173
+      ],
+      "box_extremity": 0.536791,
+      "tgt_extremity": 0.389554,
+      "yaw_extremity": 0.912956,
+      "edge_score": 0.567853,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 33
+    },
+    {
+      "seed": 2026128025,
+      "box_x": -0.07047498,
+      "box_y": 0.0020304,
+      "box_yaw": -0.180887,
+      "tgt_x": 0.16371936,
+      "tgt_y": 0.19745531,
+      "signature_mm": [
+        -70,
+        2,
+        164,
+        197
+      ],
+      "box_extremity": 0.894483,
+      "tgt_extremity": 0.643975,
+      "yaw_extremity": 0.904435,
+      "edge_score": 0.821321,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 33
+    },
+    {
+      "seed": 2026126855,
+      "box_x": -0.21485713,
+      "box_y": 0.21512808,
+      "box_yaw": -0.08618675,
+      "tgt_x": 0.23013959,
+      "tgt_y": 0.18237945,
+      "signature_mm": [
+        -215,
+        215,
+        230,
+        182
+      ],
+      "box_extremity": 0.685756,
+      "tgt_extremity": 0.560197,
+      "yaw_extremity": 0.430934,
+      "edge_score": 0.597124,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 34
+    },
+    {
+      "seed": 2026124502,
+      "box_x": -0.07294413,
+      "box_y": 0.0122598,
+      "box_yaw": 0.17900092,
+      "tgt_x": 0.19938587,
+      "tgt_y": 0.15002064,
+      "signature_mm": [
+        -73,
+        12,
+        199,
+        150
+      ],
+      "box_extremity": 0.838816,
+      "tgt_extremity": 0.74299,
+      "yaw_extremity": 0.895005,
+      "edge_score": 0.821306,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 34
+    },
+    {
+      "seed": 2026124412,
+      "box_x": -0.1179924,
+      "box_y": 0.1941941,
+      "box_yaw": -0.16808589,
+      "tgt_x": 0.2455324,
+      "tgt_y": 0.15597858,
+      "signature_mm": [
+        -118,
+        194,
+        246,
+        156
+      ],
+      "box_extremity": 0.452145,
+      "tgt_extremity": 0.85537,
+      "yaw_extremity": 0.840429,
+      "edge_score": 0.650769,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 35
+    },
+    {
+      "seed": 2026126507,
+      "box_x": -0.23191295,
+      "box_y": 0.00609375,
+      "box_yaw": 0.15018082,
+      "tgt_x": 0.23676432,
+      "tgt_y": 0.19201075,
+      "signature_mm": [
+        -232,
+        6,
+        237,
+        192
+      ],
+      "box_extremity": 0.887651,
+      "tgt_extremity": 0.755373,
+      "yaw_extremity": 0.750904,
+      "edge_score": 0.820618,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 35
+    },
+    {
+      "seed": 2026126623,
+      "box_x": -0.21102069,
+      "box_y": 0.08077298,
+      "box_yaw": 0.15434228,
+      "tgt_x": 0.20263452,
+      "tgt_y": 0.15910605,
+      "signature_mm": [
+        -211,
+        81,
+        203,
+        159
+      ],
+      "box_extremity": 0.498768,
+      "tgt_extremity": 0.519592,
+      "yaw_extremity": 0.771711,
+      "edge_score": 0.559604,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 36
+    },
+    {
+      "seed": 2026126240,
+      "box_x": -0.05634248,
+      "box_y": 0.00635216,
+      "box_yaw": 0.18519712,
+      "tgt_x": 0.15159995,
+      "tgt_y": 0.19242333,
+      "signature_mm": [
+        -56,
+        6,
+        152,
+        192
+      ],
+      "box_extremity": 0.9429,
+      "tgt_extremity": 0.539935,
+      "yaw_extremity": 0.925986,
+      "edge_score": 0.818628,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 36
+    },
+    {
+      "seed": 2026124531,
+      "box_x": -0.14265937,
+      "box_y": 0.22947665,
+      "box_yaw": 0.07364024,
+      "tgt_x": 0.21733398,
+      "tgt_y": 0.18137303,
+      "signature_mm": [
+        -143,
+        229,
+        217,
+        181
+      ],
+      "box_extremity": 0.593284,
+      "tgt_extremity": 0.437945,
+      "yaw_extremity": 0.368201,
+      "edge_score": 0.501666,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 37
+    },
+    {
+      "seed": 2026127426,
+      "box_x": -0.05104507,
+      "box_y": 0.01171867,
+      "box_yaw": 0.10190067,
+      "tgt_x": 0.10716428,
+      "tgt_y": 0.19241623,
+      "signature_mm": [
+        -51,
+        12,
+        107,
+        192
+      ],
+      "box_extremity": 0.948815,
+      "tgt_extremity": 0.807278,
+      "yaw_extremity": 0.509503,
+      "edge_score": 0.818491,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 37
+    },
+    {
+      "seed": 2026126428,
+      "box_x": -0.17739341,
+      "box_y": 0.21772985,
+      "box_yaw": 0.05506378,
+      "tgt_x": 0.23159376,
+      "tgt_y": 0.15191914,
+      "signature_mm": [
+        -177,
+        218,
+        232,
+        152
+      ],
+      "box_extremity": 0.55918,
+      "tgt_extremity": 0.843136,
+      "yaw_extremity": 0.275319,
+      "edge_score": 0.587595,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 38
+    },
+    {
+      "seed": 2026125790,
+      "box_x": -0.07247418,
+      "box_y": 0.24336414,
+      "box_yaw": 0.12244511,
+      "tgt_x": 0.23425776,
+      "tgt_y": 0.19874834,
+      "signature_mm": [
+        -72,
+        243,
+        234,
+        199
+      ],
+      "box_extremity": 0.865352,
+      "tgt_extremity": 0.873681,
+      "yaw_extremity": 0.612226,
+      "edge_score": 0.817226,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 38
+    },
+    {
+      "seed": 2026128264,
+      "box_x": -0.13042473,
+      "box_y": 0.21457467,
+      "box_yaw": 0.11380359,
+      "tgt_x": 0.24707606,
+      "tgt_y": 0.16767869,
+      "signature_mm": [
+        -130,
+        215,
+        247,
+        168
+      ],
+      "box_extremity": 0.525277,
+      "tgt_extremity": 0.710391,
+      "yaw_extremity": 0.569018,
+      "edge_score": 0.589559,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 39
+    },
+    {
+      "seed": 2026126489,
+      "box_x": -0.23507707,
+      "box_y": 0.23526167,
+      "box_yaw": -0.18752637,
+      "tgt_x": 0.22798948,
+      "tgt_y": 0.16027735,
+      "signature_mm": [
+        -235,
+        235,
+        228,
+        160
+      ],
+      "box_extremity": 0.866574,
+      "tgt_extremity": 0.65038,
+      "yaw_extremity": 0.937632,
+      "edge_score": 0.815927,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 39
+    },
+    {
+      "seed": 2026125775,
+      "box_x": -0.06551264,
+      "box_y": 0.06315748,
+      "box_yaw": -0.12662958,
+      "tgt_x": 0.20352708,
+      "tgt_y": 0.16127242,
+      "signature_mm": [
+        -66,
+        63,
+        204,
+        161
+      ],
+      "box_extremity": 0.692307,
+      "tgt_extremity": 0.472329,
+      "yaw_extremity": 0.633148,
+      "edge_score": 0.614482,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 40
+    },
+    {
+      "seed": 2026127079,
+      "box_x": -0.23350692,
+      "box_y": 0.19914864,
+      "box_yaw": 0.19617159,
+      "tgt_x": 0.23398181,
+      "tgt_y": 0.15188459,
+      "signature_mm": [
+        -234,
+        199,
+        234,
+        152
+      ],
+      "box_extremity": 0.724298,
+      "tgt_extremity": 0.858306,
+      "yaw_extremity": 0.980858,
+      "edge_score": 0.815812,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 40
+    },
+    {
+      "seed": 2026125990,
+      "box_x": -0.12386832,
+      "box_y": 0.07372967,
+      "box_yaw": -0.12688484,
+      "tgt_x": 0.2186158,
+      "tgt_y": 0.17903036,
+      "signature_mm": [
+        -124,
+        74,
+        219,
+        179
+      ],
+      "box_extremity": 0.343889,
+      "tgt_extremity": 0.426722,
+      "yaw_extremity": 0.634424,
+      "edge_score": 0.426846,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 41
+    },
+    {
+      "seed": 2026125440,
+      "box_x": -0.07963166,
+      "box_y": 0.00609888,
+      "box_yaw": 0.1985061,
+      "tgt_x": 0.17114187,
+      "tgt_y": 0.19832857,
+      "signature_mm": [
+        -80,
+        6,
+        171,
+        198
+      ],
+      "box_extremity": 0.836651,
+      "tgt_extremity": 0.660833,
+      "yaw_extremity": 0.99253,
+      "edge_score": 0.815081,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 41
+    },
+    {
+      "seed": 2026126811,
+      "box_x": -0.2009481,
+      "box_y": 0.22722234,
+      "box_yaw": -0.03150817,
+      "tgt_x": 0.2335317,
+      "tgt_y": 0.18062614,
+      "signature_mm": [
+        -201,
+        227,
+        234,
+        181
+      ],
+      "box_extremity": 0.681298,
+      "tgt_extremity": 0.574328,
+      "yaw_extremity": 0.157541,
+      "edge_score": 0.544455,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 42
+    },
+    {
+      "seed": 2026128147,
+      "box_x": -0.2337226,
+      "box_y": 0.01032266,
+      "box_yaw": -0.19141213,
+      "tgt_x": 0.23579739,
+      "tgt_y": 0.18276525,
+      "signature_mm": [
+        -234,
+        10,
+        236,
+        183
+      ],
+      "box_extremity": 0.878238,
+      "tgt_extremity": 0.613841,
+      "yaw_extremity": 0.957061,
+      "edge_score": 0.814684,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 42
+    },
+    {
+      "seed": 2026124992,
+      "box_x": -0.24379982,
+      "box_y": 0.21670574,
+      "box_yaw": 0.1523126,
+      "tgt_x": 0.24860756,
+      "tgt_y": 0.17301434,
+      "signature_mm": [
+        -244,
+        217,
+        249,
+        173
+      ],
+      "box_extremity": 0.842044,
+      "tgt_extremity": 0.696248,
+      "yaw_extremity": 0.761563,
+      "edge_score": 0.782209,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 43
+    },
+    {
+      "seed": 2026127531,
+      "box_x": -0.21707978,
+      "box_y": 0.01429877,
+      "box_yaw": 0.15225558,
+      "tgt_x": 0.23531951,
+      "tgt_y": 0.15078161,
+      "signature_mm": [
+        -217,
+        14,
+        235,
+        151
+      ],
+      "box_extremity": 0.785581,
+      "tgt_extremity": 0.890304,
+      "yaw_extremity": 0.761278,
+      "edge_score": 0.812137,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 43
+    },
+    {
+      "seed": 2026125872,
+      "box_x": -0.18463521,
+      "box_y": 0.07361631,
+      "box_yaw": -0.10013608,
+      "tgt_x": 0.20483948,
+      "tgt_y": 0.19568815,
+      "signature_mm": [
+        -185,
+        74,
+        205,
+        196
+      ],
+      "box_extremity": 0.380091,
+      "tgt_extremity": 0.649266,
+      "yaw_extremity": 0.50068,
+      "edge_score": 0.484961,
+      "stratum": "far_placement",
+      "far_bin": "190_205",
+      "priority": 44
+    },
+    {
+      "seed": 2026128079,
+      "box_x": -0.24993536,
+      "box_y": 0.19263015,
+      "box_yaw": -0.18244813,
+      "tgt_x": 0.21770394,
+      "tgt_y": 0.19769083,
+      "signature_mm": [
+        -250,
+        193,
+        218,
+        198
+      ],
+      "box_extremity": 0.803565,
+      "tgt_extremity": 0.757627,
+      "yaw_extremity": 0.912241,
+      "edge_score": 0.811519,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 44
+    },
+    {
+      "seed": 2026127187,
+      "box_x": -0.14777353,
+      "box_y": 0.14754347,
+      "box_yaw": 0.14859328,
+      "tgt_x": 0.21996037,
+      "tgt_y": 0.18162256,
+      "signature_mm": [
+        -148,
+        148,
+        220,
+        182
+      ],
+      "box_extremity": 0.128493,
+      "tgt_extremity": 0.463433,
+      "yaw_extremity": 0.742966,
+      "edge_score": 0.35187,
+      "stratum": "far_placement",
+      "far_bin": "205_220",
+      "priority": 45
+    },
+    {
+      "seed": 2026126879,
+      "box_x": -0.0519686,
+      "box_y": 0.14538422,
+      "box_yaw": 0.16499286,
+      "tgt_x": 0.1016193,
+      "tgt_y": 0.15050726,
+      "signature_mm": [
+        -52,
+        145,
+        102,
+        151
+      ],
+      "box_extremity": 0.702712,
+      "tgt_extremity": 0.97906,
+      "yaw_extremity": 0.824964,
+      "edge_score": 0.810067,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 45
+    },
+    {
+      "seed": 2026125076,
+      "box_x": -0.21958607,
+      "box_y": 0.22557791,
+      "box_yaw": 0.19485043,
+      "tgt_x": 0.23494714,
+      "tgt_y": 0.18661877,
+      "signature_mm": [
+        -220,
+        226,
+        235,
+        187
+      ],
+      "box_extremity": 0.75221,
+      "tgt_extremity": 0.653784,
+      "yaw_extremity": 0.974252,
+      "edge_score": 0.767091,
+      "stratum": "far_placement",
+      "far_bin": "220_235",
+      "priority": 46
+    },
+    {
+      "seed": 2026125430,
+      "box_x": -0.24289114,
+      "box_y": 0.00796055,
+      "box_yaw": 0.18607533,
+      "tgt_x": 0.17884312,
+      "tgt_y": 0.15674174,
+      "signature_mm": [
+        -243,
+        8,
+        179,
+        157
+      ],
+      "box_extremity": 0.932621,
+      "tgt_extremity": 0.517691,
+      "yaw_extremity": 0.930377,
+      "edge_score": 0.807693,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 46
+    },
+    {
+      "seed": 2026127846,
+      "box_x": -0.1066857,
+      "box_y": 0.09667977,
+      "box_yaw": -0.19694025,
+      "tgt_x": 0.24997753,
+      "tgt_y": 0.19250929,
+      "signature_mm": [
+        -107,
+        97,
+        250,
+        193
+      ],
+      "box_extremity": 0.345647,
+      "tgt_extremity": 0.863111,
+      "yaw_extremity": 0.984701,
+      "edge_score": 0.628697,
+      "stratum": "far_placement",
+      "far_bin": "235_250",
+      "priority": 47
+    },
+    {
+      "seed": 2026124748,
+      "box_x": -0.22983763,
+      "box_y": 0.22436384,
+      "box_yaw": 0.17628425,
+      "tgt_x": 0.13547563,
+      "tgt_y": 0.15095558,
+      "signature_mm": [
+        -230,
+        224,
+        135,
+        151
+      ],
+      "box_extremity": 0.796645,
+      "tgt_extremity": 0.775479,
+      "yaw_extremity": 0.881421,
+      "edge_score": 0.807251,
+      "stratum": "edge_pose",
+      "far_bin": null,
+      "priority": 47
+    }
+  ],
+  "manifest_sha256": "b4d3b41dcd07a8ebd7dadd2fd0f550c9556585e1687a33374573a2efd950e3df"
+}

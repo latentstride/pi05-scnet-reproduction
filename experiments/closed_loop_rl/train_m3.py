@@ -18,8 +18,10 @@ from experiments.closed_loop_rl.datasets import (
     DEFAULT_DPO_WEIGHTING_MODE,
     PROMPT,
     Clean150TrainReader,
+    SixPhaseH5Sampler,
     build_dpo_window_pairs,
     build_rft_positive_pool,
+    inspect_h5_rgb_encoding,
     load_norm_stats,
     load_query_npz,
     perturb_state_samples,
@@ -56,7 +58,12 @@ def _atomic_save(path: Path, obj):
     tmp.replace(path)
 
 
-def verify_no_val_or_holdout_leakage(seeds, *, subset_path: str | Path = DEFAULT_SUBSET) -> bool:
+def verify_no_val_or_holdout_leakage(
+    seeds,
+    *,
+    subset_path: str | Path = DEFAULT_SUBSET,
+    require_rl_train_subset: bool = True,
+) -> bool:
     """Fail-closed training leakage guard: strictly reject any RL_VAL or H seed."""
     verify_hard_subset(subset_path)
     subset = read(subset_path)
@@ -66,7 +73,8 @@ def verify_no_val_or_holdout_leakage(seeds, *, subset_path: str | Path = DEFAULT
     seed_set = {int(s) for s in seeds}
     require(not seed_set.intersection(val_seeds), f"M3 leakage guard: RL_VAL seeds forbidden: {sorted(seed_set & val_seeds)}")
     require(not seed_set.intersection(holdout_seeds), f"M3 leakage guard: H seeds forbidden: {sorted(seed_set & holdout_seeds)}")
-    require(seed_set.issubset(allowed_train), f"M3 leakage guard: non-RL_TRAIN seeds found: {sorted(seed_set - allowed_train)}")
+    if require_rl_train_subset:
+        require(seed_set.issubset(allowed_train), f"M3 leakage guard: non-RL_TRAIN seeds found: {sorted(seed_set - allowed_train)}")
     return True
 
 
@@ -1147,17 +1155,319 @@ def run_dpo_training(
     return summary
 
 
+def run_m3c_hard_tail_training(
+    *,
+    output_dir: str | Path,
+    project_root: str | Path,
+    runtime_root: str | Path,
+    base_params: str | Path,
+    ema2000_dir: str | Path,
+    clean150_h5: str | Path,
+    hard_tail_h5: str | Path,
+    subset_path: str | Path = DEFAULT_SUBSET,
+    sampler_mode: str = "sixphase",
+    rank: int = DEFAULT_LORA_RANK,
+    alpha: float = DEFAULT_LORA_ALPHA,
+    total_steps: int = 400,
+    warmup_steps: int = 20,
+    peak_lr: float = 1e-5,
+    end_lr: float = 1e-6,
+    weight_decay: float = 0.01,
+    grad_clip: float = 1.0,
+    micro_batch: int = 4,
+    grad_accum: int = 4,
+    replay_ratio: float = 0.5,
+    state_noise_rad: float = 0.003,
+    checkpoint_steps: tuple[int, ...] = (250, 400),
+    log_every: int = 10,
+    seed: int = 42,
+    max_minutes: float | None = None,
+    max_cu: float | None = None,
+    cu_rate_per_hr: float = 13.1,
+    on_checkpoint=None,
+) -> dict:
+    """Execute M3-C (Hard-Tail Expert SFT-LoRA) with identical architecture/base to M3-A & M3-B.
+
+    Mixes 50% clean150 Replay Anchor + 50% Hard-Tail 60-ep Expert H5 using SixPhaseH5Sampler
+    (or uniform fallback) for 400 steps, dual-saving step=250 and step=400 incremental packages
+    and finishing with FP32 Merge-on-Export (52 safetensors shards).
+    """
+    import jax
+    import jax.numpy as jnp
+    import optax
+
+    require(sampler_mode in ("sixphase", "uniform"), f"Unsupported sampler_mode: {sampler_mode}")
+    require(micro_batch >= 2 and micro_batch % 2 == 0, "micro_batch must be even >= 2 for 50/50 mix")
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    t_model_start = time.monotonic()
+    ctx = _prepare_jax_model_and_adapter(
+        project_root=Path(project_root),
+        runtime_root=Path(runtime_root),
+        base_params=Path(base_params),
+        ema2000_dir=Path(ema2000_dir),
+        rank=rank,
+        alpha=alpha,
+        seed=seed,
+    )
+    model_load_s = round(time.monotonic() - t_model_start, 2)
+    runtime_prompt = ctx["runtime_prompt"]
+    print(
+        f"[M3C MODEL READY] trainable={ctx['param_counts']['total_trainable_params']} "
+        f"(lora={ctx['param_counts']['lora_params']}, action_io={ctx['param_counts']['action_io_params']}) | "
+        f"load_s={model_load_s} | sampler={sampler_mode} | steps={total_steps}",
+        flush=True,
+    )
+
+    graph = ctx["graph"]
+    params_treedef = ctx["params_treedef"]
+    params_leaf_keys = ctx["params_leaf_keys"]
+    ema_fp32_flat = ctx["ema_fp32_flat"]
+    frozen_base = ctx["frozen_base"]
+    frozen_ema_bf16 = ctx["frozen_ema_bf16"]
+    trainable = ctx["trainable_jax"]
+    adapter_cfg = ctx["adapter_config"]
+    policy = ctx["policy"]
+    nnx = ctx["nnx"]
+
+    n_replay = max(1, int(round(micro_batch * replay_ratio)))
+    n_expert = micro_batch - n_replay
+    require(n_expert >= 1, "at least 1 Hard-Tail expert sample per microbatch required")
+
+    tx = optax.chain(optax.clip_by_global_norm(grad_clip), optax.adamw(1.0, weight_decay=weight_decay))
+    opt_state = tx.init(trainable)
+
+    @jax.jit
+    def grad_step(adp, f_ema, f_base, key, obs, target):
+        def loss_fn(a):
+            merged_flat = apply_lora_to_flat_weights(f_ema, a, config=adapter_cfg, xp=jnp)
+            ema_state = _merge_ema_state(jax, params_treedef, params_leaf_keys, merged_flat)
+            pi = nnx.merge(graph, ema_state, f_base)
+            pi.train()
+            per_sample = jnp.mean(pi.compute_loss(key, obs, target, train=True), axis=-1)
+            total_l = jnp.mean(per_sample)
+            rep_l = jnp.mean(per_sample[:n_replay])
+            exp_l = jnp.mean(per_sample[n_replay:])
+            return total_l, (rep_l, exp_l)
+
+        return jax.value_and_grad(loss_fn, has_aux=True)(adp)
+
+    @jax.jit
+    def accum_add(a, b):
+        return jax.tree.map(lambda x, y: x + y, a, b)
+
+    @jax.jit
+    def apply_update(adp, o_state, grad_sum, lr_val):
+        g = jax.tree.map(lambda x: x / float(grad_accum), grad_sum)
+        updates, o_state = tx.update(g, o_state, adp)
+        scaled = jax.tree.map(lambda u: lr_val * u, updates)
+        adp = optax.apply_updates(adp, scaled)
+        return adp, o_state, jnp.array([optax.global_norm(g), optax.global_norm(scaled)])
+
+    rng_replay = np.random.default_rng(int(seed))
+    rng_expert = np.random.default_rng(int(seed) + 1009)
+    t0 = time.monotonic()
+    jit_step1_s = None
+    log_path = out_dir / "train_log.jsonl"
+    saved_ckpts = []
+    checkpoint_delta_norms = {}
+    stop_reason = "completed"
+    last_record = None
+
+    with (
+        Clean150TrainReader(clean150_h5, subset_path=subset_path) as replay_ds,
+        Clean150TrainReader(hard_tail_h5, subset_path=subset_path) as expert_ds,
+    ):
+        require(replay_ds.prompt == runtime_prompt, f"clean150 prompt mismatch: {replay_ds.prompt!r}")
+        require(expert_ds.prompt == runtime_prompt, f"hard_tail prompt mismatch: {expert_ds.prompt!r}")
+        verify_no_val_or_holdout_leakage(replay_ds.train_seeds, subset_path=subset_path, require_rl_train_subset=False)
+        verify_no_val_or_holdout_leakage(expert_ds.train_seeds, subset_path=subset_path, require_rl_train_subset=False)
+
+        clean150_rgb_diag = inspect_h5_rgb_encoding(replay_ds, max_episodes=min(10, replay_ds.num_episodes))
+        hard_tail_rgb_diag = inspect_h5_rgb_encoding(expert_ds, max_episodes=min(10, expert_ds.num_episodes))
+        print(f"[RGB AUDIT clean150] {json.dumps(clean150_rgb_diag, ensure_ascii=False)}", flush=True)
+        print(f"[RGB AUDIT hard_tail] {json.dumps(hard_tail_rgb_diag, ensure_ascii=False)}", flush=True)
+        require(
+            clean150_rgb_diag["color_check_all_passed"],
+            f"clean150 RGB color check failed after legacy/XPL decode: {clean150_rgb_diag}",
+        )
+        require(
+            hard_tail_rgb_diag["color_check_all_passed"],
+            f"hard_tail RGB color check failed: {hard_tail_rgb_diag}",
+        )
+
+        replay_sampler = SixPhaseH5Sampler(replay_ds) if sampler_mode == "sixphase" else None
+        expert_sampler = SixPhaseH5Sampler(expert_ds) if sampler_mode == "sixphase" else None
+        sampler_manifests = (
+            dict(replay=replay_sampler.manifest(), hard_tail=expert_sampler.manifest())
+            if sampler_mode == "sixphase"
+            else dict(mode="uniform")
+        )
+        _atomic_save(
+            out_dir / "m3c_data_audit.json",
+            dict(
+                sampler_mode=sampler_mode,
+                clean150=dict(episodes=replay_ds.num_episodes, windows=replay_ds.num_windows, rgb=clean150_rgb_diag),
+                hard_tail=dict(episodes=expert_ds.num_episodes, windows=expert_ds.num_windows, rgb=hard_tail_rgb_diag),
+                samplers=sampler_manifests,
+            ),
+        )
+        print(
+            f"[M3C DATA READY] clean150=({replay_ds.num_episodes} eps, {replay_ds.num_windows} wins) | "
+            f"hard_tail=({expert_ds.num_episodes} eps, {expert_ds.num_windows} wins) | leakage=PASS",
+            flush=True,
+        )
+
+        for step in range(1, total_steps + 1):
+            grad_sum = None
+            micro_losses, micro_rep, micro_exp = [], [], []
+            for micro in range(grad_accum):
+                idx = (step - 1) * grad_accum + micro + 1
+                if replay_sampler is not None and expert_sampler is not None:
+                    replay_samples = replay_sampler.sample_batch(seed, idx, n_replay)
+                    expert_samples = expert_sampler.sample_batch(seed + 1009, idx, n_expert)
+                else:
+                    replay_samples = replay_ds.sample_batch(rng_replay, n_replay)
+                    expert_samples = expert_ds.sample_batch(rng_expert, n_expert)
+                batch_samples = perturb_state_samples(
+                    replay_samples + expert_samples, idx, sigma_rad=state_noise_rad
+                )
+                obs, target = policy.batch(batch_samples)
+                key = jax.random.fold_in(jax.random.key(seed), idx)
+                (loss_val, (rep_val, exp_val)), g = grad_step(
+                    trainable, frozen_ema_bf16, frozen_base, key, obs, target
+                )
+                grad_sum = g if grad_sum is None else accum_add(grad_sum, g)
+                micro_losses.append(float(loss_val))
+                micro_rep.append(float(rep_val))
+                micro_exp.append(float(exp_val))
+
+            lr_val = warmup_cosine_lr(
+                step,
+                peak_lr=peak_lr,
+                end_lr=end_lr,
+                warmup_steps=warmup_steps,
+                total_steps=total_steps,
+            )
+            trainable, opt_state, norms = apply_update(trainable, opt_state, grad_sum, jnp.asarray(lr_val, jnp.float32))
+            norms_np = np.asarray(norms)
+            if not np.isfinite(micro_losses).all() or not np.isfinite(norms_np).all():
+                raise FloatingPointError(f"Non-finite M3-C update at step {step}")
+
+            elapsed_s = time.monotonic() - t0
+            if step == 1:
+                jit_step1_s = round(elapsed_s, 2)
+            est_cu = (elapsed_s / 3600.0) * cu_rate_per_hr
+            vram = _device_vram_gb(jax)
+            record = dict(
+                mode="M3C_HARD_TAIL_SFT_LORA",
+                step=step,
+                total_loss=round(float(np.mean(micro_losses)), 6),
+                flow_loss=round(float(np.mean(micro_losses)), 6),
+                replay_loss=round(float(np.mean(micro_rep)), 6),
+                hard_tail_loss=round(float(np.mean(micro_exp)), 6),
+                grad_norm=round(float(norms_np[0]), 6),
+                clip_scale=round(compute_clip_scale(float(norms_np[0]), grad_clip), 6),
+                update_norm=round(float(norms_np[1]), 6),
+                learning_rate=lr_val,
+                vram_in_use_gb=vram["vram_in_use_gb"],
+                peak_vram_gb=vram["peak_vram_gb"],
+                elapsed_s=round(elapsed_s, 2),
+                est_cu=round(est_cu, 4),
+            )
+            last_record = record
+            with log_path.open("a") as f:
+                f.write(json.dumps(record) + "\n")
+            if step == 1 or step % log_every == 0 or step == total_steps:
+                print(json.dumps(record), flush=True)
+
+            if step in checkpoint_steps:
+                adp_np = _adapter_jax_to_numpy(trainable, adapter_cfg)
+                d_norms = compute_adapter_delta_norms(ema_fp32_flat, adp_np)
+                checkpoint_delta_norms[f"step-{step:04d}"] = d_norms
+                ckpt_meta = dict(record, delta_norms=d_norms)
+                ckpt_path = save_incremental_checkpoint(
+                    out_dir / f"checkpoints/step-{step:04d}",
+                    adp_np,
+                    metadata=ckpt_meta,
+                )
+                saved_ckpts.append(str(ckpt_path))
+                print(f"[CKPT DELTA_W step-{step:04d}] {json.dumps(d_norms)}", flush=True)
+                if on_checkpoint is not None:
+                    on_checkpoint(step, ckpt_path, ckpt_meta)
+
+            if (max_minutes is not None and elapsed_s / 60.0 >= max_minutes) or (
+                max_cu is not None and est_cu >= max_cu
+            ):
+                stop_reason = "budget_or_time_cap"
+                if step not in checkpoint_steps:
+                    adp_np = _adapter_jax_to_numpy(trainable, adapter_cfg)
+                    d_norms = compute_adapter_delta_norms(ema_fp32_flat, adp_np)
+                    checkpoint_delta_norms[f"step-{step:04d}"] = d_norms
+                    ckpt_path = save_incremental_checkpoint(
+                        out_dir / f"checkpoints/step-{step:04d}",
+                        adp_np,
+                        metadata=dict(record, delta_norms=d_norms),
+                    )
+                    saved_ckpts.append(str(ckpt_path))
+                break
+
+    train_total_s = round(time.monotonic() - t0, 2)
+    t_export_start = time.monotonic()
+    final_adapter = _adapter_jax_to_numpy(trainable, adapter_cfg)
+    export_manifest = export_merged_ema_safetensors(
+        ema2000_dir,
+        final_adapter,
+        out_dir / "merged_ema_safetensors",
+        metadata=dict(
+            mode="M3C_HARD_TAIL_SFT_LORA",
+            sampler_mode=sampler_mode,
+            final_step=last_record["step"],
+            stop_reason=stop_reason,
+            delta_norms=compute_adapter_delta_norms(ema_fp32_flat, final_adapter),
+        ),
+    )
+    export_s = round(time.monotonic() - t_export_start, 2)
+    summary = dict(
+        stage="M3C_HARD_TAIL_SFT_LORA",
+        stop_reason=stop_reason,
+        sampler_mode=sampler_mode,
+        final_record=last_record,
+        param_counts=ctx["param_counts"],
+        clean150_rgb_audit=clean150_rgb_diag,
+        hard_tail_rgb_audit=hard_tail_rgb_diag,
+        saved_checkpoints=saved_ckpts,
+        checkpoint_delta_norms=checkpoint_delta_norms,
+        timings_s=dict(
+            model_load_s=model_load_s,
+            jit_step1_s=jit_step1_s,
+            train_steps_2_to_end_s=round(train_total_s - (jit_step1_s or 0.0), 2),
+            train_total_s=train_total_s,
+            fp32_merge_export_s=export_s,
+        ),
+        export_dir=str(out_dir / "merged_ema_safetensors"),
+        export_sha256=export_manifest["export_sha256"],
+        modified_leaves=export_manifest["modified_leaves"],
+        max_abs_delta_overall=export_manifest["max_abs_delta_overall"],
+    )
+    _atomic_save(out_dir / "m3c_summary.json", summary)
+    return summary
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("rft", "dpo"), required=True)
+    parser.add_argument("--mode", choices=("rft", "dpo", "m3c"), required=True)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--project-root", default=ROOT, type=Path)
     parser.add_argument("--runtime-root", required=True, type=Path)
     parser.add_argument("--base-params", required=True, type=Path)
     parser.add_argument("--ema2000-dir", required=True, type=Path)
     parser.add_argument("--clean150-h5", required=True, type=Path)
-    parser.add_argument("--m2-root", required=True, type=Path)
-    parser.add_argument("--m1-root", required=True, type=Path)
+    parser.add_argument("--hard-tail-h5", default=None, type=Path)
+    parser.add_argument("--sampler", choices=("sixphase", "uniform"), default="sixphase")
+    parser.add_argument("--m2-root", default=None, type=Path)
+    parser.add_argument("--m1-root", default=None, type=Path)
     parser.add_argument("--subset", default=DEFAULT_SUBSET, type=Path)
     parser.add_argument("--rank", type=int, default=DEFAULT_LORA_RANK)
     parser.add_argument("--alpha", type=float, default=DEFAULT_LORA_ALPHA)
@@ -1180,7 +1490,30 @@ def main(argv=None):
 
     max_arm12_diff = None if (args.max_arm12_diff is not None and args.max_arm12_diff < 0.0) else args.max_arm12_diff
 
-    if args.mode == "rft":
+    if args.mode == "m3c":
+        require(args.hard_tail_h5 is not None, "--hard-tail-h5 is required for --mode m3c")
+        res = run_m3c_hard_tail_training(
+            output_dir=args.output_dir,
+            project_root=args.project_root,
+            runtime_root=args.runtime_root,
+            base_params=args.base_params,
+            ema2000_dir=args.ema2000_dir,
+            clean150_h5=args.clean150_h5,
+            hard_tail_h5=args.hard_tail_h5,
+            subset_path=args.subset,
+            sampler_mode=args.sampler,
+            rank=args.rank,
+            alpha=args.alpha,
+            total_steps=args.steps or 400,
+            warmup_steps=args.warmup_steps,
+            peak_lr=args.peak_lr,
+            end_lr=args.end_lr,
+            max_minutes=args.max_minutes,
+            max_cu=args.max_cu,
+            seed=args.seed,
+        )
+    elif args.mode == "rft":
+        require(args.m1_root is not None and args.m2_root is not None, "--m1-root and --m2-root required for rft")
         res = run_rft_training(
             output_dir=args.output_dir,
             project_root=args.project_root,
@@ -1202,6 +1535,7 @@ def main(argv=None):
             seed=args.seed,
         )
     else:
+        require(args.m1_root is not None and args.m2_root is not None, "--m1-root and --m2-root required for dpo")
         res = run_dpo_training(
             output_dir=args.output_dir,
             project_root=args.project_root,

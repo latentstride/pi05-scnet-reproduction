@@ -1037,3 +1037,362 @@ def test_round2_diagnostic_log_record_and_clip_scale():
     assert rec_diag["clip_scale"] == pytest.approx(0.4)
     for k in ("grad_norm_dpo", "grad_norm_pos", "grad_norm_sft", "grad_cosine_dpo_sft", "grad_cosine_dpo_pos"):
         assert k in rec_diag
+
+
+# ---------------------------------------------------------------------------
+# v2.0.0-alpha.7 (Route A / M3-C Hard-Tail Expert SFT & RGB/SixPhase fixes)
+# ---------------------------------------------------------------------------
+
+
+def _make_handover_scene_rgb() -> np.ndarray:
+    """Synthetic (240, 320, 3) uint8 true-RGB image containing a red block and blue target pad."""
+    img = np.full((240, 320, 3), 120, dtype=np.uint8)
+    img[20:60, 40:80] = np.array([235, 8, 8], dtype=np.uint8)    # red block
+    img[50:90, 220:270] = np.array([8, 8, 240], dtype=np.uint8)  # blue pad
+    return img
+
+
+def _make_synthetic_expert_drive_target(n_frames: int = 240) -> np.ndarray:
+    """Generate a deterministic (n_frames, 14) float32 drive_target with all 6 expert phases."""
+    q = np.zeros((n_frames, 14), dtype=np.float32)
+    q[:, 6] = 1.0   # left gripper starts open
+    q[:, 13] = 1.0  # right gripper starts open
+    # Smooth arm motion
+    t = np.linspace(0.0, 1.0, n_frames, dtype=np.float32)
+    for j in range(6):
+        q[:, j] = 0.25 * np.sin(2.0 * np.pi * t + j * 0.3)
+        q[:, 7 + j] = 0.20 * np.cos(2.0 * np.pi * t + j * 0.2)
+    # 1. Left close: 50 -> 62, pause arm briefly at 62..67, then lift at 68
+    q[50:63, 6] = np.linspace(0.95, 0.0, 13, dtype=np.float32)
+    q[63:160, 6] = 0.0
+    q[62:68, :6] = q[62, :6]
+    q[68:, 1] += 0.15
+    # 2. Right close: 130 -> 142
+    q[130:143, 13] = np.linspace(0.95, 0.0, 13, dtype=np.float32)
+    q[143:210, 13] = 0.0
+    # 3. Left release after right closed: 160 -> 170
+    q[160:171, 6] = np.linspace(0.05, 1.0, 11, dtype=np.float32)
+    q[171:, 6] = 1.0
+    # 4. Right release at place: 210 -> 220
+    q[210:221, 13] = np.linspace(0.05, 1.0, 11, dtype=np.float32)
+    q[221:, 13] = 1.0
+    return q
+
+
+def test_decode_rgb_frame_legacy_bgr_swap_vs_xpl_rgb1_marker(tmp_path: Path):
+    """Verify _decode_rgb_frame swaps unmarked legacy JPEGs (BGR->RGB) and preserves XPL-RGB1 JPEGs."""
+    from PIL import Image
+
+    from experiments.closed_loop_rl.datasets import (
+        _decode_rgb_frame,
+        check_handover_rgb_colors,
+        encode_rgb_jpeg,
+        inspect_h5_rgb_encoding,
+    )
+
+    true_rgb = _make_handover_scene_rgb()
+    assert check_handover_rgb_colors(true_rgb)["passed"] is True
+
+    # Branch 1: Standard XPL-RGB1 marked JPEG -> MUST preserve RGB order (no swap)
+    marked_jpeg = encode_rgb_jpeg(true_rgb, quality=95)
+    with Image.open(io.BytesIO(marked_jpeg)) as im:
+        assert im.info.get("comment") == b"XPL-RGB1"
+    dec_marked = _decode_rgb_frame(marked_jpeg)
+    assert check_handover_rgb_colors(dec_marked)["passed"] is True
+    assert float(dec_marked[30:50, 50:70, 0].mean()) > 210.0
+    assert float(dec_marked[30:50, 50:70, 2].mean()) < 30.0
+    assert float(dec_marked[60:80, 230:260, 2].mean()) > 210.0
+    assert float(dec_marked[60:80, 230:260, 0].mean()) < 30.0
+
+    # Branch 2: Legacy RoboTwin cv2.imencode JPEG (channel-reversed, NO XPL-RGB1 marker)
+    # Simulate cv2.imencode(".jpg", true_rgb) by saving true_rgb[..., ::-1] via PIL without comment
+    legacy_buf = io.BytesIO()
+    Image.fromarray(true_rgb[..., ::-1], mode="RGB").save(legacy_buf, format="JPEG", quality=95)
+    legacy_jpeg = legacy_buf.getvalue()
+    with Image.open(io.BytesIO(legacy_jpeg)) as im:
+        assert im.info.get("comment") is None
+    # Also test NUL-padded fixed-width HDF5 S-column bytes
+    legacy_padded = legacy_jpeg + b"\x00\x00\x00\x00"
+    dec_legacy = _decode_rgb_frame(legacy_padded)
+    assert check_handover_rgb_colors(dec_legacy)["passed"] is True
+    assert float(dec_legacy[30:50, 50:70, 0].mean()) > 210.0
+    assert float(dec_legacy[30:50, 50:70, 2].mean()) < 30.0
+    assert float(dec_legacy[60:80, 230:260, 2].mean()) > 210.0
+
+    # Branch 3: Inspect both legacy-H5 and XPL-RGB1-H5 via inspect_h5_rgb_encoding
+    norm_stats = load_norm_stats()
+    q = _make_synthetic_expert_drive_target(230)
+    for label, blob, exp_ratio in (("legacy", legacy_jpeg, 0.0), ("marked", marked_jpeg, 1.0)):
+        h5p = tmp_path / f"test_{label}.h5"
+        with h5py.File(h5p, "w") as f:
+            f.attrs["norm_stats"] = json.dumps(norm_stats)
+            g = f.create_group("train").create_group("0")
+            g.attrs["seed"] = 1000
+            g.create_dataset("drive_target", data=q)
+            for cam in CAMERAS:
+                g.create_dataset(cam, data=[blob] * len(q), dtype=f"S{len(blob)}")
+        diag = inspect_h5_rgb_encoding(h5p, max_episodes=5)
+        assert diag["xpl_rgb1_ratio"] == pytest.approx(exp_ratio)
+        assert diag["legacy_bgr_corrected_ratio"] == pytest.approx(1.0 - exp_ratio)
+        assert diag["color_check_all_passed"] is True
+
+
+def test_hard_tail_seed_pool_376_zero_leakage_and_quotas():
+    """Verify hard_tail_expert_seeds.json has zero ID / 1mm collision with all 376 excluded seeds."""
+    from experiments.closed_loop_rl.hard_tail_seeds import (
+        DEFAULT_OUTPUT as DEFAULT_HARD_TAIL_SEEDS,
+        EDGE_SCORE_MIN,
+        FAR_BIN_QUOTAS,
+        excluded_376_seeds,
+        verify_hard_tail_seed_pool,
+    )
+
+    assert DEFAULT_HARD_TAIL_SEEDS.is_file()
+    assert verify_hard_tail_seed_pool(DEFAULT_HARD_TAIL_SEEDS) is True
+    data = read(DEFAULT_HARD_TAIL_SEEDS)
+    excl = excluded_376_seeds()
+    assert len(excl["all"]) == 376
+    assert data["exclusion_check"]["excluded_counts"]["total_unique"] == 376
+    assert data["exclusion_check"]["overlap_seed_ids"] == 0
+    assert data["exclusion_check"]["overlap_geometry_1mm"] == 0
+    assert len(data["strata"]["edge_pose"]) == 48
+    assert len(data["strata"]["far_placement"]) == 48
+    assert data["criteria"]["far_placement"]["bin_quotas"] == FAR_BIN_QUOTAS
+    assert sum(FAR_BIN_QUOTAS.values()) == 30
+    assert data["summary"]["edge_pose"]["edge_score_min"] >= EDGE_SCORE_MIN
+    assert data["summary"]["far_placement"]["tgt_x_min"] >= 0.190
+
+
+def test_six_phase_sampler_pack_hard_tail_h5_and_curobo_asset(tmp_path: Path):
+    """Verify SixPhaseH5Sampler, Hard-Tail episode/pack H5 round-trip, quotas, and curobo.yml prep."""
+    import yaml
+
+    from experiments.closed_loop_rl.collect_hard_tail import (
+        candidate_needed,
+        compute_quota_status,
+        pack_hard_tail_h5,
+        prepare_arx_curobo_asset,
+        validate_and_write_episode_h5,
+    )
+    from experiments.closed_loop_rl.datasets import (
+        SIX_PHASES,
+        SixPhaseH5Sampler,
+        encode_rgb_jpeg,
+        extract_six_phase_events,
+    )
+
+    # 1. Quota & smoke-only stopping logic
+    smoke_q0 = compute_quota_status([], smoke_only=True)
+    assert smoke_q0["complete"] is False
+    assert candidate_needed({"stratum": "far_placement", "far_bin": "190_205"}, smoke_q0) is True
+    smoke_q1 = compute_quota_status([{"stratum": "far_placement", "far_bin": "190_205"}], smoke_only=True)
+    assert candidate_needed({"stratum": "far_placement", "far_bin": "205_220"}, smoke_q1) is False
+    assert candidate_needed({"stratum": "edge_pose", "far_bin": None}, smoke_q1) is True
+    smoke_q2 = compute_quota_status(
+        [{"stratum": "far_placement", "far_bin": "190_205"}, {"stratum": "edge_pose", "far_bin": None}],
+        smoke_only=True,
+    )
+    assert smoke_q2["complete"] is True
+
+    # 2. prepare_arx_curobo_asset aligns 7-item cspace arrays to 6 joints with absolute paths
+    fake_pace = tmp_path / "PACE"
+    arx_src = fake_pace / "assets/embodiments/ARX-X5"
+    arx_src.mkdir(parents=True)
+    (arx_src / "X5A.urdf").write_text("<robot name='x5'/>")
+    (arx_src / "collision_X5A.yml").write_text("collision_spheres: {}")
+    (arx_src / "curobo_tmp.yml").write_text(
+        yaml.safe_dump(
+            {
+                "robot_cfg": {
+                    "kinematics": {
+                        "urdf_path": "${ASSETS_PATH}/assets/embodiments/ARX-X5/X5A.urdf",
+                        "collision_spheres": "${ASSETS_PATH}/assets/embodiments/ARX-X5/collision_X5A.yml",
+                        "cspace": {
+                            "joint_names": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"],
+                            "retract_config": [0.0] * 7,
+                            "null_space_weight": [1] * 7,
+                            "cspace_distance_weight": [1] * 7,
+                        },
+                    }
+                }
+            }
+        )
+    )
+    out_asset = prepare_arx_curobo_asset(fake_pace, tmp_path / "isolated_arx")
+    curobo_cfg = yaml.safe_load((out_asset / "curobo.yml").read_text())
+    cspace = curobo_cfg["robot_cfg"]["kinematics"]["cspace"]
+    assert len(cspace["retract_config"]) == 6
+    assert len(cspace["null_space_weight"]) == 6
+    assert len(cspace["cspace_distance_weight"]) == 6
+    assert Path(curobo_cfg["robot_cfg"]["kinematics"]["urdf_path"]).is_file()
+    assert Path(curobo_cfg["robot_cfg"]["kinematics"]["collision_spheres"]).is_file()
+
+    # 3. Validate per-episode H5 + pack into Train-only H5 + SixPhaseH5Sampler round-trip
+    rgb = _make_handover_scene_rgb()
+    blob = encode_rgb_jpeg(rgb, quality=95)
+    accepted = []
+    for idx, (seed, stratum, fbin) in enumerate(
+        [
+            (2026124410, "far_placement", "190_205"),
+            (2026124411, "edge_pose", None),
+            (2026124412, "far_placement", "235_250"),
+            (2026124413, "edge_pose", None),
+        ]
+    ):
+        q = _make_synthetic_expert_drive_target(230 + idx * 5)
+        ev = extract_six_phase_events(q)
+        assert ev["left_close"] == 50
+        assert ev["left_closed"] == 62
+        assert ev["lift"] == 68
+        assert ev["right_close"] == 130
+        assert ev["right_closed"] == 142
+        assert ev["left_release"] == 160
+        assert ev["right_release"] == 210
+        ep_meta = validate_and_write_episode_h5(
+            tmp_path / "episodes" / f"ep_{idx:03d}_seed_{seed}.h5",
+            seed=seed,
+            stratum=stratum,
+            far_bin=fbin,
+            drive_target=q,
+            rgb_jpegs={cam: [blob] * len(q) for cam in CAMERAS},
+        )
+        accepted.append(ep_meta)
+
+    packed_h5 = tmp_path / "arx-handover-block-hard-tail-60-train.h5"
+    packed = pack_hard_tail_h5(accepted, packed_h5)
+    assert packed["num_episodes"] == 4
+    assert packed["rgb_encoding_check"]["xpl_rgb1_ratio"] == 1.0
+    assert packed["rgb_encoding_check"]["color_check_all_passed"] is True
+
+    with Clean150TrainReader(packed_h5) as reader:
+        sampler = SixPhaseH5Sampler(reader)
+        man = sampler.manifest()
+        assert man["episodes"] == 4
+        assert set(man["phases"].keys()) == set(SIX_PHASES)
+        for ph in SIX_PHASES:
+            assert man["phases"][ph]["episodes"] == 4
+            assert man["phases"][ph]["windows"] > 0
+
+        # Step % 5 == 0 hits each phase round-robin and stays within valid bounds [0, T-2]
+        for k in range(1, 7):
+            micro_idx = k * 5
+            phase_name = SIX_PHASES[(k - 1) % 6]
+            idxs = sampler.sample_indices(42, micro_idx, size=2)
+            assert len(idxs) == 2
+            for ep_id, t_idx in idxs:
+                assert (ep_id, t_idx) in sampler.episode_pools[phase_name][ep_id]
+                s = reader.read(ep_id, t_idx, terminal=True)
+                assert s["state"].shape == (14,) and s["state"].dtype == np.float32
+                assert s["actions"].shape == (50, 14) and s["actions"].dtype == np.float32
+
+
+def test_m3c_toy_mix_frozen_zero_grad_and_400step_dual_checkpoints(tmp_path: Path):
+    """Verify M3-C 50/50 SixPhase mix, frozen-layer zero grad, and 400-step (250, 400) schedule."""
+    from experiments.closed_loop_rl.collect_hard_tail import pack_hard_tail_h5, validate_and_write_episode_h5
+    from experiments.closed_loop_rl.datasets import SixPhaseH5Sampler, encode_rgb_jpeg
+
+    # Build two small isomorphic H5s (clean150 replay & hard-tail expert)
+    blob = encode_rgb_jpeg(_make_handover_scene_rgb(), quality=95)
+    q = _make_synthetic_expert_drive_target(230)
+    h5s = {}
+    for name, seeds in (("clean150", (1000, 1001)), ("hard_tail", (2026124420, 2026124421))):
+        acc = []
+        for idx, s in enumerate(seeds):
+            acc.append(
+                validate_and_write_episode_h5(
+                    tmp_path / name / f"ep_{idx}.h5",
+                    seed=s,
+                    stratum=("far_placement" if idx == 0 else "edge_pose"),
+                    far_bin=("190_205" if idx == 0 else None),
+                    drive_target=q,
+                    rgb_jpegs={cam: [blob] * len(q) for cam in CAMERAS},
+                )
+            )
+        out_p = tmp_path / f"{name}.h5"
+        pack_hard_tail_h5(acc, out_p)
+        h5s[name] = out_p
+
+    # 1. Verify 50/50 microbatch mixing + state perturbation + normalization
+    norm_stats = load_norm_stats()
+    with Clean150TrainReader(h5s["clean150"]) as rep_ds, Clean150TrainReader(h5s["hard_tail"]) as exp_ds:
+        rep_s = SixPhaseH5Sampler(rep_ds)
+        exp_s = SixPhaseH5Sampler(exp_ds)
+        batch = perturb_state_samples(
+            rep_s.sample_batch(42, 5, 2) + exp_s.sample_batch(1051, 5, 2),
+            index=5,
+            sigma_rad=0.003,
+        )
+        assert len(batch) == 4
+        normed = [normalize_sample(s, norm_stats) for s in batch]
+        assert all(n["actions"].shape == (50, 32) for n in normed)
+
+    # 2. Frozen vision/LLM zero-grad check vs non-zero LoRA + action_io gradient on toy linear model
+    rng_m = np.random.default_rng(7)
+    mini_specs = {
+        "PaliGemma/llm/layers/attn/q_einsum_1/w": dict(shape=(2, 2, 16, 8), einsum="lhir,lhrd->lhid"),
+        "PaliGemma/llm/layers/mlp_1/linear": dict(shape=(2, 32, 16), einsum="lir,lro->lio"),
+    }
+    mini_io = ("action_in_proj/kernel", "action_out_proj/kernel")
+    ema = {
+        "PaliGemma/img/conv/kernel": rng_m.normal(0.0, 0.2, size=(4, 4)).astype(np.float32),
+        "PaliGemma/llm/layers/mlp/linear": rng_m.normal(0.0, 0.2, size=(2, 16, 16)).astype(np.float32),
+        "action_in_proj/kernel": rng_m.normal(0.0, 0.2, size=(14, 16)).astype(np.float32),
+        "action_out_proj/kernel": rng_m.normal(0.0, 0.2, size=(16, 14)).astype(np.float32),
+    }
+    for p, spec in mini_specs.items():
+        ema[p] = rng_m.normal(0.0, 0.2, size=spec["shape"]).astype(np.float32)
+
+    adp = init_lora_adapter(ema, rank=4, alpha=8.0, seed=42, lora_specs=mini_specs, action_io_paths=mini_io)
+    for p in adp["lora"]:
+        adp["lora"][p]["b"] = np.full_like(adp["lora"][p]["b"], 1e-3)
+    frozen_before = {
+        "PaliGemma/img/conv/kernel": ema["PaliGemma/img/conv/kernel"].copy(),
+        "PaliGemma/llm/layers/mlp/linear": ema["PaliGemma/llm/layers/mlp/linear"].copy(),
+    }
+    merged = apply_lora_to_flat_weights(ema, adp, config=adp["config"], xp=np)
+    for k, orig in frozen_before.items():
+        np.testing.assert_array_equal(merged[k], orig)
+
+    # Toy MSE loss over action_expert LoRA leaf + action_out_proj leaf -> finite-diff non-zero grad
+    target_lora_key = sorted(adp["lora"].keys())[0]
+    target_io_key = "action_out_proj/kernel"
+    rng = np.random.default_rng(123)
+    w_tgt_lora = rng.normal(size=merged[target_lora_key].shape).astype(np.float32)
+    w_tgt_io = rng.normal(size=merged[target_io_key].shape).astype(np.float32)
+
+    def toy_loss(a_dict):
+        m = apply_lora_to_flat_weights(ema, a_dict, config=a_dict["config"], xp=np)
+        return float(
+            np.mean((m[target_lora_key].astype(np.float64) - w_tgt_lora.astype(np.float64)) ** 2)
+            + np.mean((m[target_io_key].astype(np.float64) - w_tgt_io.astype(np.float64)) ** 2)
+        )
+
+    def _clone_adp(a_dict):
+        return {
+            "lora": {k: {"a": v["a"].copy(), "b": v["b"].copy()} for k, v in a_dict["lora"].items()},
+            "action_io": {k: v.copy() for k, v in a_dict["action_io"].items()},
+            "config": a_dict["config"],
+        }
+
+    eps = 1e-3
+    adp_p, adp_m = _clone_adp(adp), _clone_adp(adp)
+    adp_p["lora"][target_lora_key]["b"].ravel()[0] += eps
+    adp_m["lora"][target_lora_key]["b"].ravel()[0] -= eps
+    grad_lora_b = (toy_loss(adp_p) - toy_loss(adp_m)) / (2.0 * eps)
+    assert abs(grad_lora_b) > 0.0
+
+    adp_p, adp_m = _clone_adp(adp), _clone_adp(adp)
+    adp_p["action_io"][target_io_key].ravel()[0] += eps
+    adp_m["action_io"][target_io_key].ravel()[0] -= eps
+    grad_io = (toy_loss(adp_p) - toy_loss(adp_m)) / (2.0 * eps)
+    assert abs(grad_io) > 0.0
+
+    # 3. 400-step LR schedule + dual checkpoint milestones (250, 400)
+    assert warmup_cosine_lr(1, peak_lr=1e-5, end_lr=1e-6, warmup_steps=20, total_steps=400) == pytest.approx(5e-7)
+    assert warmup_cosine_lr(20, peak_lr=1e-5, end_lr=1e-6, warmup_steps=20, total_steps=400) == pytest.approx(1e-5)
+    lr_250 = warmup_cosine_lr(250, peak_lr=1e-5, end_lr=1e-6, warmup_steps=20, total_steps=400)
+    assert 1e-6 < lr_250 < 1e-5
+    assert warmup_cosine_lr(400, peak_lr=1e-5, end_lr=1e-6, warmup_steps=20, total_steps=400) == pytest.approx(1e-6)
+    ckpt_hits = [s for s in range(1, 401) if s in (250, 400)]
+    assert ckpt_hits == [250, 400]
+

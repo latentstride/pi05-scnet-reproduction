@@ -29,6 +29,15 @@ DEFAULT_DPO_NN_ALIGN_RADIUS = 3
 DEFAULT_DPO_MAX_ARM12_DIFF = 0.35
 DEFAULT_DPO_COLLISION_WEIGHT = 0.5
 DEFAULT_DPO_WEIGHTING_MODE = "inv_freq_ep"
+RGB_MARKER = b"XPL-RGB1"
+SIX_PHASES = (
+    "approach",
+    "left_close",
+    "lift",
+    "right_approach",
+    "handover_dual_grip_and_release",
+    "right_place",
+)
 
 
 def _atomic_save(path, obj):
@@ -39,15 +48,60 @@ def _atomic_save(path, obj):
     tmp.replace(path)
 
 
+def _insert_rgb_marker(jpeg_bytes: bytes) -> bytes:
+    """Stamp a JPEG COM segment with b'XPL-RGB1' right after JFIF APP0 (matching decode_image_bit.py)."""
+    seg_len = len(RGB_MARKER) + 2
+    segment = b"\xff\xfe" + seg_len.to_bytes(2, "big") + RGB_MARKER
+    offset = 2
+    if len(jpeg_bytes) >= 6 and jpeg_bytes[2:4] == b"\xff\xe0":
+        app0_end = 4 + int.from_bytes(jpeg_bytes[4:6], "big")
+        if app0_end <= len(jpeg_bytes):
+            offset = app0_end
+    return jpeg_bytes[:offset] + segment + jpeg_bytes[offset:]
+
+
+def encode_rgb_jpeg(rgb: np.ndarray, *, quality: int = 95) -> bytes:
+    """Encode an HWC uint8 RGB frame into a standard RGB JPEG stamped with COM='XPL-RGB1'."""
+    arr = np.asarray(rgb)
+    require(
+        arr.ndim == 3 and arr.shape == (240, 320, 3) and arr.dtype == np.uint8,
+        f"Expected (240, 320, 3) uint8 RGB image, got shape={arr.shape} dtype={arr.dtype}",
+    )
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=int(quality))
+    return _insert_rgb_marker(buf.getvalue())
+
+
+def _extract_encoded_bytes(raw) -> bytes | None:
+    """Normalize an HDF5/bytes image buffer to stripped bytes, or None if already a decoded 3D array."""
+    if isinstance(raw, np.ndarray):
+        if raw.ndim == 3 and raw.shape == (240, 320, 3) and raw.dtype == np.uint8:
+            return None
+        if raw.dtype.kind in {"S", "U"}:
+            item = raw.item() if raw.ndim == 0 else raw.tobytes()
+            b = item.encode("utf-8") if isinstance(item, str) else bytes(item)
+            return b.rstrip(b"\x00")
+        if raw.ndim == 1 and raw.dtype == np.uint8:
+            return raw.tobytes().rstrip(b"\x00")
+        return None
+    if isinstance(raw, (bytes, bytearray, memoryview, np.bytes_)):
+        return bytes(raw).rstrip(b"\x00")
+    return None
+
+
 def _decode_rgb_frame(raw) -> np.ndarray:
-    """Decode either raw (240, 320, 3) uint8 RGB array or JPEG-encoded bytes into uint8 RGB."""
+    """Decode either raw (240, 320, 3) uint8 RGB array or JPEG bytes into true uint8 RGB.
+
+    Strictly matches runtime/scripts/step5_arx/data.py:decode_rgb:
+      - Standard XPolicyLab JPEGs carry JPEG COM comment == b'XPL-RGB1' -> keep RGB order.
+      - Legacy RoboTwin cv2.imencode JPEGs lack that marker (stored BGR-swapped) -> swap R/B back.
+    """
     if isinstance(raw, np.ndarray) and raw.ndim == 3 and raw.shape == (240, 320, 3) and raw.dtype == np.uint8:
         return raw
-    if isinstance(raw, np.ndarray) and raw.ndim == 1 and raw.dtype == np.uint8:
-        raw_bytes = raw.tobytes()
-    elif isinstance(raw, (bytes, bytearray, memoryview, np.bytes_)):
-        raw_bytes = bytes(raw)
-    else:
+    raw_bytes = _extract_encoded_bytes(raw)
+    if raw_bytes is None:
         arr = np.asarray(raw)
         if arr.ndim == 3 and arr.shape == (240, 320, 3):
             return arr.astype(np.uint8, copy=False)
@@ -56,8 +110,149 @@ def _decode_rgb_frame(raw) -> np.ndarray:
 
     with Image.open(io.BytesIO(raw_bytes)) as img:
         rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
+        if img.format == "JPEG" and img.info.get("comment") != RGB_MARKER:
+            rgb = rgb[..., ::-1].copy()
     require(rgb.shape == (240, 320, 3), f"Unexpected decoded RGB shape {rgb.shape}")
     return rgb
+
+
+def check_handover_rgb_colors(rgb: np.ndarray, *, min_pixels: int = 40) -> dict:
+    """Position-invariant red-block / blue-target RGB channel verification on a decoded head_camera frame."""
+    arr = np.asarray(rgb, dtype=np.uint8)
+    require(arr.ndim == 3 and arr.shape == (240, 320, 3), f"bad RGB frame shape {arr.shape}")
+    r = arr[..., 0].astype(np.int32)
+    g = arr[..., 1].astype(np.int32)
+    b = arr[..., 2].astype(np.int32)
+    red_mask = (r >= 150) & (g <= 70) & (b <= 70) & ((r - b) >= 100)
+    blue_mask = (b >= 150) & (r <= 70) & (g <= 70) & ((b - r) >= 100)
+    red_px = int(red_mask.sum())
+    blue_px = int(blue_mask.sum())
+    red_mean = [round(float(x), 2) for x in arr[red_mask].mean(axis=0)] if red_px > 0 else None
+    blue_mean = [round(float(x), 2) for x in arr[blue_mask].mean(axis=0)] if blue_px > 0 else None
+    passed = bool(
+        red_px >= min_pixels
+        and blue_px >= min_pixels
+        and red_mean is not None
+        and blue_mean is not None
+        and red_mean[0] > 170.0
+        and red_mean[2] < 60.0
+        and blue_mean[2] > 170.0
+        and blue_mean[0] < 60.0
+    )
+    return dict(
+        passed=passed,
+        red_pixels=red_px,
+        blue_pixels=blue_px,
+        red_mean_rgb=red_mean,
+        blue_mean_rgb=blue_mean,
+    )
+
+
+def inspect_h5_rgb_encoding(
+    h5_or_reader,
+    *,
+    max_episodes: int = 10,
+    camera: str = "head_camera",
+    min_pixels: int = 40,
+) -> dict:
+    """Audit XPL-RGB1 marker ratio and decoded red-block/blue-pad color sanity on an H5 dataset."""
+    from PIL import Image
+
+    close_after = False
+    if isinstance(h5_or_reader, (str, Path)):
+        reader = Clean150TrainReader(h5_or_reader)
+        close_after = True
+    else:
+        reader = h5_or_reader
+
+    try:
+        ep_ids = sorted(reader.episodes.keys(), key=str)[: max(1, int(max_episodes))]
+        raw_array_n = 0
+        marked_n = 0
+        legacy_n = 0
+        other_fmt_n = 0
+        color_pass_n = 0
+        color_samples = []
+        for ep_id in ep_ids:
+            grp = reader.episodes[ep_id]
+            raw = _resolve_camera_dataset(grp, camera)[0]
+            raw_bytes = _extract_encoded_bytes(raw)
+            if raw_bytes is None:
+                raw_array_n += 1
+            else:
+                with Image.open(io.BytesIO(raw_bytes)) as img:
+                    if img.format == "JPEG":
+                        if img.info.get("comment") == RGB_MARKER:
+                            marked_n += 1
+                        else:
+                            legacy_n += 1
+                    else:
+                        other_fmt_n += 1
+            rgb = _decode_rgb_frame(raw)
+            cc = check_handover_rgb_colors(rgb, min_pixels=min_pixels)
+            if cc["passed"]:
+                color_pass_n += 1
+            color_samples.append(dict(episode=ep_id, **cc))
+
+        jpeg_total = marked_n + legacy_n
+        return dict(
+            h5_path=str(reader.h5_path),
+            camera=camera,
+            sampled_episodes=len(ep_ids),
+            raw_array_count=raw_array_n,
+            jpeg_marked_xpl_rgb1_count=marked_n,
+            jpeg_legacy_unmarked_count=legacy_n,
+            other_format_count=other_fmt_n,
+            xpl_rgb1_ratio=(round(marked_n / jpeg_total, 4) if jpeg_total > 0 else None),
+            legacy_bgr_corrected_ratio=(round(legacy_n / jpeg_total, 4) if jpeg_total > 0 else None),
+            color_check_passed_count=color_pass_n,
+            color_check_all_passed=(color_pass_n == len(ep_ids) and len(ep_ids) > 0),
+            sample_diagnostics=color_samples[:3],
+        )
+    finally:
+        if close_after:
+            reader.close()
+
+
+def extract_six_phase_events(targets: np.ndarray) -> dict[str, int]:
+    """Extract the 7 handover_block expert phase event indices from (T, 14) drive_target.
+
+    Exact self-contained equivalent of runtime/scripts/step5_arx/sampling.py:grasp_events +
+    experiments/final_clean150_ema/sampling_six.py:events.
+    """
+    q = np.asarray(targets, dtype=np.float64)
+    require(q.ndim == 2 and q.shape[1] == ACTION_DIM_ACTIVE and len(q) >= 10, f"bad drive_target shape {q.shape}")
+    left_grip = q[:, 6]
+    starts = np.flatnonzero(np.diff(left_grip) < -1e-4) + 1
+    require(starts.size > 0, "Expert episode has no left gripper closure")
+    close = int(starts[0])
+    closed_rel = np.flatnonzero(left_grip[close:] <= 1e-4)
+    require(closed_rel.size > 0, "Expert left gripper does not complete closure")
+    left_closed = close + int(closed_rel[0])
+    moving_rel = np.flatnonzero(np.max(np.abs(np.diff(q[left_closed:, :6], axis=0)), axis=1) > 1e-4)
+    require(moving_rel.size > 0, "Expert episode has no left arm movement after closure")
+    lift = left_closed + 1 + int(moving_rel[0])
+
+    def _first(cond: np.ndarray, start: int, name: str) -> int:
+        idx = np.flatnonzero(cond & (np.arange(len(cond)) >= start))
+        require(idx.size > 0, f"Missing expert event {name}")
+        return int(idx[0])
+
+    right_delta = np.r_[0.0, np.diff(q[:, 13])]
+    right_close = _first(right_delta < -1e-4, left_closed, "right_close")
+    right_closed = _first(q[:, 13] <= 1e-4, right_close, "right_closed")
+    left_delta = np.r_[0.0, np.diff(q[:, 6])]
+    left_release = _first(left_delta > 1e-4, right_closed, "left_release_after_right_closed")
+    right_release = _first(right_delta > 1e-4, left_release, "right_release_at_place")
+    return dict(
+        left_close=close,
+        lift=lift,
+        left_closed=left_closed,
+        right_close=right_close,
+        right_closed=right_closed,
+        left_release=left_release,
+        right_release=right_release,
+    )
 
 
 def _resolve_camera_dataset(group, cam_name: str):
@@ -175,6 +370,7 @@ class Clean150TrainReader:
         *,
         norm_stats_path: str | Path | None = None,
         seed_mapping_path: str | Path | None = None,
+        events_manifest_path: str | Path | None = None,
         subset_path: str | Path = DEFAULT_SUBSET,
     ):
         import h5py
@@ -189,6 +385,22 @@ class Clean150TrainReader:
 
         raw_prompt = self.file.attrs.get("prompt", PROMPT)
         self.prompt = raw_prompt.decode() if isinstance(raw_prompt, bytes) else str(raw_prompt)
+
+        # Optional external events mapping (e.g. research/final_20261126/collection-manifest.json)
+        self._external_events: dict = {}
+        if events_manifest_path is None:
+            default_manifest = FINAL / "collection-manifest.json"
+            if default_manifest.is_file():
+                events_manifest_path = default_manifest
+        if events_manifest_path is not None and Path(events_manifest_path).is_file():
+            em = read(events_manifest_path)
+            if isinstance(em, dict) and isinstance(em.get("accepted"), list):
+                for item in em["accepted"]:
+                    if isinstance(item, dict) and "events" in item:
+                        if "train_episode" in item:
+                            self._external_events[int(item["train_episode"])] = dict(item["events"])
+                        if "episode_id" in item:
+                            self._external_events[item["episode_id"]] = dict(item["events"])
 
         # Locate episode groups: either under `train/` or directly at root for flat train-only exports.
         container = self.file["train"] if "train" in self.file else self.file
@@ -218,6 +430,33 @@ class Clean150TrainReader:
             require(n_frames >= 2, f"Episode {ep_id} too short ({n_frames})")
             for t in range(n_frames - 1):
                 self._indices.append((ep_id, t))
+
+    def episode_events(self, ep_id, *, verify_against_drive: bool = True) -> dict[str, int]:
+        """Return 6-phase event indices for an episode (from H5 attrs, collection-manifest, or drive_target)."""
+        grp = self.episodes[ep_id]
+        stored = None
+        if "events" in grp.attrs:
+            raw = grp.attrs["events"]
+            stored = json.loads(raw.decode() if isinstance(raw, bytes) else str(raw))
+        elif ep_id in self._external_events:
+            # Only trust collection-manifest.json if episode seed (if present) or frame count matches
+            cand = self._external_events[ep_id]
+            if int(grp["drive_target"].shape[0]) > int(cand.get("right_release", -1)):
+                stored = cand
+
+        computed = extract_six_phase_events(grp["drive_target"][:])
+        if stored is not None and verify_against_drive:
+            # Verify stored metadata matches drive_target if keys match
+            keys = ("left_close", "lift", "left_closed", "right_close", "right_closed", "left_release", "right_release")
+            if all(k in stored for k in keys):
+                # If stored came from H5 attrs (Hard-Tail H5), require exact agreement
+                if "events" in grp.attrs:
+                    for k in keys:
+                        require(
+                            int(stored[k]) == int(computed[k]),
+                            f"Episode {ep_id} H5 attrs event mismatch on {k}: {stored[k]} != {computed[k]}",
+                        )
+        return computed
 
     def _extract_train_seeds(self, seed_mapping_path: str | Path | None) -> set[int]:
         seeds = set()
@@ -297,6 +536,89 @@ class Clean150TrainReader:
 
     def __exit__(self, *args):
         self.close()
+
+
+class SixPhaseH5Sampler:
+    """Clean150 native SixPhaseSampler ported to Clean150TrainReader (works for clean150 & Hard-Tail H5).
+
+    Exact rule matching experiments/final_clean150_ema/sampling_six.py:
+      - 80% uniform terminal windows (micro_index % 5 != 0)
+      - Every 5th microbatch (micro_index % 5 == 0): round-robin across SIX_PHASES,
+        episode-uniform draw (1 random frame inside that phase's window per drawn episode).
+    """
+
+    def __init__(self, reader: Clean150TrainReader):
+        self.reader = reader
+        self.terminal_windows = tuple(reader.indices())
+        self.phases: dict[str, list[tuple]] = {name: [] for name in SIX_PHASES}
+        self.episode_pools: dict[str, dict] = {name: {} for name in SIX_PHASES}
+        self.events: dict = {}
+
+        for ep_id in sorted(reader.episodes.keys(), key=str):
+            n_frames = int(reader.episodes[ep_id]["drive_target"].shape[0])
+            ev = reader.episode_events(ep_id)
+            self.events[str(ep_id)] = ev
+            close, lift, rc, lr, rr = (
+                ev["left_close"],
+                ev["lift"],
+                ev["right_close"],
+                ev["left_release"],
+                ev["right_release"],
+            )
+            ranges = (
+                range(close - 8, close - 4),
+                range(close - 4, close),
+                range(lift - 4, lift),
+                range(rc - 8, rc - 4),
+                list(range(rc - 4, rc)) + list(range(lr - 4, lr)),
+                range(lr, rr + 4),
+            )
+            for phase, idxs in zip(SIX_PHASES, ranges, strict=True):
+                pool = sorted({(ep_id, int(t)) for t in idxs if 0 <= int(t) < n_frames - 1})
+                require(len(pool) > 0, f"Empty SixPhase pool ep={ep_id} phase={phase} events={ev}")
+                self.episode_pools[phase][ep_id] = pool
+                self.phases[phase].extend(pool)
+
+    def sample_indices(self, seed: int, micro_index: int, size: int) -> list[tuple]:
+        size = int(size)
+        require(size >= 1, "batch size must be >= 1")
+        rng = np.random.default_rng(np.random.SeedSequence([int(seed), int(micro_index)]))
+        if int(micro_index) % 5 != 0:
+            replace = len(self.terminal_windows) < size
+            chosen = rng.choice(len(self.terminal_windows), size=size, replace=replace)
+            return [self.terminal_windows[int(i)] for i in chosen]
+        phase = SIX_PHASES[(int(micro_index) // 5 - 1) % len(SIX_PHASES)]
+        eps = sorted(self.episode_pools[phase].keys(), key=str)
+        replace = len(eps) < size
+        selected_idx = rng.choice(len(eps), size=size, replace=replace)
+        out = []
+        for idx in selected_idx:
+            ep = eps[int(idx)]
+            pool = self.episode_pools[phase][ep]
+            out.append(pool[int(rng.integers(len(pool)))])
+        return out
+
+    def sample_batch(self, seed: int, micro_index: int, size: int) -> list[dict]:
+        return [self.reader.read(ep, t, terminal=True) for ep, t in self.sample_indices(seed, micro_index, size)]
+
+    def manifest(self) -> dict:
+        return dict(
+            episodes=len(self.events),
+            terminal_windows=len(self.terminal_windows),
+            phases={
+                k: dict(windows=len(v), episodes=len(self.episode_pools[k]))
+                for k, v in self.phases.items()
+            },
+            rule=(
+                "80% uniform terminal windows; every fifth microbatch round-robin six phases, "
+                "episode-uniform; original targets unchanged"
+            ),
+            windows=(
+                "approach left_close-8:-4; left_close left_close-4:0; lift lift-4:0; "
+                "right_approach right_close-8:-4; handover union right_close-4:0 and left_release-4:0; "
+                "right_place left_release:right_release+4"
+            ),
+        )
 
 
 def _resolve_episode_native_dir(rec: dict, *, m1_root: Path | None, m2_root: Path | None) -> Path:
